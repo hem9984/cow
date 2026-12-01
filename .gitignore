@@ -2,3 +2,8 @@ node_modules
 dist
 .env*
 .claude/settings.local.json
+dist-server
+data
+coverage
+test-results
+playwright-report
