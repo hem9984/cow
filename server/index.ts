@@ -70,6 +70,8 @@ function clientIp(req: IncomingMessage): string {
 }
 
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? '';
+const ACTION_RATE = Number(process.env.ACTION_RATE ?? 30); // lobby actions per IP per minute
+const CREATE_RATE = Number(process.env.CREATE_RATE ?? 5); // games created per IP per hour
 
 // Per-IP limit for lobby actions (claims, starts).
 const actionLimits = new Map<string, { count: number; reset: number }>();
@@ -81,7 +83,7 @@ function allowAction(ip: string): boolean {
     actionLimits.set(ip, { count: 1, reset: now + 60_000 });
     return true;
   }
-  return ++e.count <= 30;
+  return ++e.count <= ACTION_RATE;
 }
 
 // Simple per-IP token bucket for game creation.
@@ -95,7 +97,7 @@ function allowCreate(ip: string): boolean {
     return true;
   }
   e.count++;
-  return e.count <= 5;
+  return e.count <= CREATE_RATE;
 }
 
 async function serveStatic(req: IncomingMessage, res: ServerResponse): Promise<void> {

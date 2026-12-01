@@ -517,7 +517,7 @@ export class GameApp implements UICtx {
           h(
             'div',
             { class: 'res-item', title: `${RES_NAMES[k]}\nIncome ${fmt(inc[k])}/day\nUpkeep ${fmt(up[k])}/day` },
-            h('span', { class: 'label' }, `${RES_ICON[k]} ${RES_SHORT[k]}`),
+            h('span', { class: 'label' }, `${RES_ICON[k]} `, h('span', { class: 'lname' }, RES_SHORT[k])),
             h('span', { class: 'val' + (short ? ' bad' : '') }, fmt(me.res[k])),
             h('span', { class: 'rate ' + (net < 0 ? 'bad' : 'muted') }, fmtSigned(net)),
           ),

@@ -102,7 +102,7 @@ const RAW: Record<UnitType, Base> = {
   motorized: {
     name: 'Motorized Infantry', short: 'MOT', category: 'infantry', domain: 'land', cls: 'soft', role: 'Fast unarmoured capture', weakness: 'Armour, air attack',
     hp: 45, speed: 24, detection: 50, attack: T(9, 4, 1.5), defense: T(10, 5, 2, 1), cost: C(160, 80, 100, 60, 40, 20), time: 120,
-    facility: 'barracks', facilityLevel: 2, day: 2, prereq: ['infantry'], description: 'Truck-borne infantry that keeps pace with tanks.',
+    facility: 'barracks', facilityLevel: 2, day: 1, prereq: ['infantry'], description: 'Truck-borne infantry that keeps pace with tanks.',
   },
   mechanized: {
     name: 'Mechanized Infantry', short: 'MEC', category: 'infantry', domain: 'land', cls: 'light', role: 'Protected mobile infantry', weakness: 'Anti-armour',
@@ -127,7 +127,7 @@ const RAW: Record<UnitType, Base> = {
   mountainInfantry: {
     name: 'Mountain Infantry', short: 'MTN', category: 'infantry', domain: 'land', cls: 'soft', role: 'Mountain fighting', weakness: 'Open-ground armour',
     hp: 45, speed: 14, detection: 55, attack: T(9, 3, 1), defense: T(11, 4, 2, 1), cost: C(140, 80, 100, 30, 0, 10), time: 110,
-    facility: 'barracks', facilityLevel: 2, day: 2, prereq: ['infantry'], terrain: MOUNTAIN, description: 'Specialists that fight and move better in mountains and hills.',
+    facility: 'barracks', facilityLevel: 2, day: 1, prereq: ['infantry'], terrain: MOUNTAIN, description: 'Specialists that fight and move better in mountains and hills.',
   },
   // ------------------------------------------------------------------ armour
   armoredCar: {
@@ -255,7 +255,7 @@ const RAW: Record<UnitType, Base> = {
   tacBomber: {
     name: 'Tactical Bomber', short: 'TBM', category: 'air', domain: 'air', cls: 'air', role: 'Damage unarmoured ground forces', weakness: 'Fighters, AA',
     hp: 45, speed: 130, detection: 60, airRange: 300, attack: T(22, 7, 3, 1, 4), defense: T(0, 0, 0, 5), cost: C(280, 0, 40, 150, 110, 50), time: 210,
-    facility: 'aircraftFactory', facilityLevel: 2, day: 2, prereq: ['fighter'], description: 'Medium bomber for close air support against infantry and guns.',
+    facility: 'aircraftFactory', facilityLevel: 2, day: 1, prereq: ['fighter'], description: 'Medium bomber for close air support against infantry and guns.',
   },
   stratBomber: {
     name: 'Strategic Bomber', short: 'SBM', category: 'air', domain: 'air', cls: 'air', role: 'Damage buildings and industrial output', weakness: 'Interception',

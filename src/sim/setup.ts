@@ -99,8 +99,7 @@ export function createGame(input: CreateOptions = {}): GameState {
     if (settings.victory.coalitionThreshold < 0) settings.victory.coalitionThreshold = preset.victory.coalitionThreshold;
   }
   if (input.coalitions === undefined) settings.coalitions = preset.coalitions;
-  settings.victory.starThreshold = Math.min(settings.victory.starThreshold, total);
-  settings.victory.coalitionThreshold = Math.min(settings.victory.coalitionThreshold, total);
+  // Explicit thresholds are validated (not clamped) against total stars by the lobby: validateVictory().
 
   const rng = new Rng(settings.seed ^ 0x9e3779b9);
   const n = gen.capitals.length;

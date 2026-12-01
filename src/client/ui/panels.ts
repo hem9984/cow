@@ -78,8 +78,8 @@ export function provincePanel(ui: UICtx, cell: number): HTMLElement {
   }
 
   // Buildings
-  if (mine || visible) el.append(buildingsSection(ui, cell));
   if (mine) el.append(productionSection(ui, cell));
+  if (mine || visible) el.append(buildingsSection(ui, cell));
 
   // Forces here
   const here = s.armies.filter((a) => session.isArmyVisible(a) && dist(a.x, a.y, c.x, c.y) < 16 && a.domain !== 'air' && a.carriedBy === undefined);

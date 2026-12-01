@@ -1,25 +1,31 @@
 // Per-nation filtered snapshots for networked play (spec 12/13). The server
 // only sends what a nation is allowed to know: fog of war, private economy
-// data, hidden submarines and cargo, and effects of unseen units.
+// data, hidden submarines and cargo, and effects of unseen units. Snapshots
+// are deltas against what the client already has (interest management):
+// provinces, armies and nations are only re-sent when they change, and the
+// diplomacy matrices travel as sparse lists.
 
-import type { Army, ChatMessage, Fx, GameEvent, GameState, Nation, Province } from './types';
+import type { Army, ChatMessage, Fx, GameEvent, GameState, Nation, Province, Relation } from './types';
 import { decodeBits, encodeBits } from './util';
-import { armyVisible, computeVision, nearestCell, viewers } from './vision';
+import { armyVisible, computeVision, nearestCell, viewers, visionOf } from './vision';
 
 export interface Snapshot {
   tick: number;
   me: number;
   full: boolean;
   matchId: string;
-  settings: GameState['settings'];
+  settings?: GameState['settings'];
   provinces: Province[]; // changed provinces only (or all when full)
-  armies: Army[];
-  nations: Nation[];
-  relations: GameState['relations'];
-  rightOfWay: GameState['rightOfWay'];
-  sharedVision: GameState['sharedVision'];
-  nap: GameState['nap'];
-  warSince: GameState['warSince'];
+  armies: Army[]; // changed visible armies
+  armyIds: number[]; // every visible army (others are removed client-side)
+  nations: Nation[]; // changed nations
+  nationCount: number;
+  /** War pairs [a, b, a, b, ...]. */
+  wars: number[];
+  /** Sparse directed treaties [a, b, rightOfWay(a→b), sharedVision(a→b), nap(a,b)] involving this nation. */
+  treaties: number[][];
+  /** Sparse [a, b, warSinceTick] involving this nation. */
+  warSince: number[][];
   coalitions: GameState['coalitions'];
   proposals: GameState['proposals'];
   events: GameEvent[];
@@ -33,13 +39,16 @@ export interface Snapshot {
 
 export interface SnapshotCache {
   provinces: Map<number, string>;
+  armies: Map<number, string>;
+  nations: string[];
+  settings: string;
   lastEvent: number;
   lastChat: number;
   lastFx: number;
 }
 
 export function newSnapshotCache(): SnapshotCache {
-  return { provinces: new Map(), lastEvent: 0, lastChat: 0, lastFx: 0 };
+  return { provinces: new Map(), armies: new Map(), nations: [], settings: '', lastEvent: 0, lastChat: 0, lastFx: 0 };
 }
 
 export { decodeBits, encodeBits };
@@ -60,12 +69,42 @@ function publicNation(n: Nation): Nation {
 }
 
 function provinceKey(p: Province): string {
-  // Cheap change signature (avoids stringifying whole provinces every frame).
   let k = `${p.owner}|${Math.round(p.morale)}|${p.capturedAt}|${p.construction ? p.construction.id + ':' + Math.ceil(p.construction.remaining / 15) : ''}|`;
   for (const b in p.buildings) k += b + (p.buildings as Record<string, number>)[b] + ':' + Math.round((p.bhp as Record<string, number>)[b] ?? -1) + ',';
   k += '|';
   for (const q of p.queue) k += q.id + ':' + Math.ceil(q.remaining / 15) + ',';
   return k;
+}
+
+function armyKey(a: Army): string {
+  let hp = 0;
+  let lv = 0;
+  for (const u of a.units) {
+    hp += u.hp;
+    lv += u.level;
+  }
+  return `${Math.round(a.x * 2)}:${Math.round(a.y * 2)}:${a.cell}:${a.units.length}:${Math.round(hp)}:${lv}:${a.order.kind}:${a.path[0] ?? -1}:${a.path.length}:${a.air ?? ''}:${a.inCombat ? 1 : 0}:${a.embarked ? 1 : 0}:${a.delay > 0 ? 1 : 0}:${a.lastCombat > 0 ? Math.floor(a.lastCombat / 20) : 0}:${a.order.kind === 'patrol' ? a.order.x + ',' + a.order.y : ''}`;
+}
+
+/** Per-tick memo of data shared by every client's snapshot. */
+interface TickMemo {
+  tick: number;
+  provKeys: string[];
+  pubNations: string[];
+  wars: number[];
+  settings: string;
+}
+const memos = new WeakMap<GameState, TickMemo>();
+function memo(s: GameState): TickMemo {
+  let m = memos.get(s);
+  if (m && m.tick === s.tick) return m;
+  const provKeys: string[] = [];
+  for (const p of s.provinces) if (p) provKeys[p.id] = provinceKey(p);
+  const wars: number[] = [];
+  for (let a = 0; a < s.relations.length; a++) for (let b = a + 1; b < s.relations.length; b++) if (s.relations[a][b] === 'war') wars.push(a, b);
+  m = { tick: s.tick, provKeys, pubNations: s.nations.map((n) => JSON.stringify(publicNation(n))), wars, settings: JSON.stringify(s.settings) };
+  memos.set(s, m);
+  return m;
 }
 
 /**
@@ -75,62 +114,74 @@ function provinceKey(p: Province): string {
 export function buildSnapshot(s: GameState, me: number, cache: SnapshotCache | null, allowSpectator = false): Snapshot {
   const alive = me >= 0 && !!s.nations[me]?.alive;
   const spectator = s.over || (!alive && allowSpectator);
-  const vis = computeVision(s, me, allowSpectator);
-  const own = new Set(spectator ? s.nations.map((n) => n.id) : alive ? viewers(s, me) : []);
+  const mm = memo(s);
+  let vis: Uint8Array;
+  let own: Set<number>;
+  if (alive && !spectator && !allowSpectator) {
+    const v = visionOf(s, me);
+    vis = v.vis;
+    own = v.own;
+  } else {
+    vis = computeVision(s, me, allowSpectator);
+    own = new Set(spectator ? s.nations.map((n) => n.id) : alive ? viewers(s, me) : []);
+  }
   const full = !cache;
   const provinces: Province[] = [];
   for (const p of s.provinces) {
     if (!p) continue;
-    let out: Province;
+    let out: Province | null = null;
     let key: string;
-    if (spectator || own.has(p.owner)) {
-      out = p;
-      key = 'o' + provinceKey(p);
-    } else if (vis[p.id]) {
-      out = { ...p, construction: null, queue: [] };
-      key = 'v' + provinceKey(out);
-    } else {
-      out = { ...p, buildings: {}, bhp: {}, construction: null, queue: [], morale: -1 };
-      key = 'h' + p.owner;
-    }
+    if (spectator || own.has(p.owner)) key = 'o' + mm.provKeys[p.id];
+    else if (vis[p.id]) key = 'v' + mm.provKeys[p.id];
+    else key = 'h' + p.owner;
     if (cache) {
       if (cache.provinces.get(p.id) === key) continue;
       cache.provinces.set(p.id, key);
     }
+    if (key[0] === 'o') out = p;
+    else if (key[0] === 'v') out = { ...p, construction: null, queue: [] };
+    else out = { ...p, buildings: {}, bhp: {}, construction: null, queue: [], morale: -1 };
     provinces.push(out);
   }
   const armies: Army[] = [];
+  const armyIds: number[] = [];
   const visibleIds = new Set<number>();
   for (const a of s.armies) {
     if (!armyVisible(s, me, a, vis, own, allowSpectator)) continue;
     visibleIds.add(a.id);
-    if (own.has(a.owner) || spectator) armies.push(a);
+    armyIds.push(a.id);
+    const mine = own.has(a.owner) || spectator;
+    if (cache) {
+      const key = mine ? 'm' + JSON.stringify(a) : 'f' + armyKey(a);
+      if (cache.armies.get(a.id) === key) continue;
+      cache.armies.set(a.id, key);
+    }
+    if (mine) armies.push(a);
     else {
       const o = a.order.kind === 'patrol' ? { kind: 'patrol', x: a.order.x, y: a.order.y, r: a.order.r } : a.order.kind === 'airStrike' ? { kind: 'airStrike' } : { kind: 'idle' };
-      armies.push({
-        ...a,
-        path: a.path.slice(0, 1),
-        waypoints: [],
-        order: o as Army['order'],
-        name: undefined,
-        base: -1,
-        carrier: undefined,
-        delay: 0,
-        nextRound: 0,
-        aaReady: 0,
-        upgradeTo: undefined,
-      });
+      armies.push({ ...a, path: a.path.slice(0, 1), waypoints: [], order: o as Army['order'], name: undefined, base: -1, carrier: undefined, delay: 0, nextRound: 0, aaReady: 0, upgradeTo: undefined });
     }
   }
-  const nations = s.nations.map((n) => (spectator || n.id === me ? n : publicNation(n)));
+  if (cache && cache.armies.size > armyIds.length * 2 + 64) {
+    const keep = new Set(armyIds);
+    for (const id of cache.armies.keys()) if (!keep.has(id)) cache.armies.delete(id);
+  }
+  const nations: Nation[] = [];
+  s.nations.forEach((n, i) => {
+    const pub = spectator || n.id === me;
+    const key = pub ? JSON.stringify(n) : mm.pubNations[i];
+    if (cache) {
+      if (cache.nations[i] === key) return;
+      cache.nations[i] = key;
+    }
+    nations.push(pub ? n : publicNation(n));
+  });
   const evFrom = cache ? cache.lastEvent : 0;
   const chFrom = cache ? cache.lastChat : 0;
   const fxFrom = cache ? cache.lastFx : 0;
   const myCo = me >= 0 ? s.nations[me]?.coalition ?? 0 : 0;
   const events = s.events.filter((e) => e.id > evFrom && (spectator || !e.to.length || e.to.includes(me)));
-  const chat = s.chat.filter(
-    (c) => c.id > chFrom && (c.coalition ? c.coalition === myCo || c.from === me : c.to === -1 || c.to === me || c.from === me),
-  );
+  const chat = s.chat.filter((c) => c.id > chFrom && (c.coalition ? c.coalition === myCo || c.from === me : c.to === -1 || c.to === me || c.from === me));
   const fx: Fx[] = [];
   for (const f of s.fx) {
     if (f.id <= fxFrom) continue;
@@ -148,10 +199,32 @@ export function buildSnapshot(s: GameState, me: number, cache: SnapshotCache | n
     if (f.fx !== undefined && !srcSeen) out = { ...f, fx: undefined, fy: undefined, src: undefined };
     fx.push(out);
   }
+  let settings: GameState['settings'] | undefined;
+  if (!cache || cache.settings !== mm.settings) {
+    settings = s.settings;
+    if (cache) cache.settings = mm.settings;
+  }
   if (cache) {
     if (s.events.length) cache.lastEvent = s.events[s.events.length - 1].id;
     if (s.chat.length) cache.lastChat = s.chat[s.chat.length - 1].id;
     if (s.fx.length) cache.lastFx = s.fx[s.fx.length - 1].id;
+  }
+  // Sparse diplomacy: only treaties involving this nation are disclosed.
+  const treaties: number[][] = [];
+  const warSince: number[][] = [];
+  const N = s.nations.length;
+  const pairs = spectator ? [...Array(N).keys()] : me >= 0 ? [me] : [];
+  for (const a of pairs) {
+    for (let b = 0; b < N; b++) {
+      if (a === b) continue;
+      for (const [x, y] of spectator ? [[a, b]] : [[a, b], [b, a]]) {
+        const row = s.rightOfWay[x][y] ? 1 : 0;
+        const sv = s.sharedVision[x][y] ? 1 : 0;
+        const nap = s.nap[x][y];
+        if (row || sv || nap) treaties.push([x, y, row, sv, nap]);
+      }
+      if (s.warSince[a][b] > -1e8) warSince.push([a, b, s.warSince[a][b]]);
+    }
   }
   const coalitions = s.coalitions.map((c) => (spectator || c.members.includes(me) ? c : { ...c, invites: c.invites.filter((x) => x === me) }));
   return {
@@ -159,16 +232,15 @@ export function buildSnapshot(s: GameState, me: number, cache: SnapshotCache | n
     me,
     full,
     matchId: s.matchId,
-    settings: s.settings,
+    settings,
     provinces,
     armies,
+    armyIds,
     nations,
-    relations: s.relations,
-    // Only treaties involving this nation are disclosed.
-    rightOfWay: spectator ? s.rightOfWay : s.rightOfWay.map((row, i) => row.map((v, j) => v && (i === me || j === me))),
-    sharedVision: spectator ? s.sharedVision : s.sharedVision.map((row, i) => row.map((v, j) => v && (i === me || j === me))),
-    nap: spectator ? s.nap : s.nap.map((row, i) => row.map((v, j) => (i === me || j === me ? v : 0))),
-    warSince: s.warSince,
+    nationCount: N,
+    wars: mm.wars,
+    treaties,
+    warSince,
     coalitions,
     proposals: s.proposals.filter((p) => spectator || p.from === me || p.to === me),
     events,
@@ -185,15 +257,34 @@ export function buildSnapshot(s: GameState, me: number, cache: SnapshotCache | n
 export function applySnapshot(local: GameState, snap: Snapshot): Uint8Array {
   local.tick = snap.tick;
   local.matchId = snap.matchId;
-  local.settings = snap.settings;
+  if (snap.settings) local.settings = snap.settings;
   for (const p of snap.provinces) local.provinces[p.id] = p;
-  local.armies = snap.armies;
-  local.nations = snap.nations;
-  local.relations = snap.relations;
-  local.rightOfWay = snap.rightOfWay;
-  local.sharedVision = snap.sharedVision;
-  local.nap = snap.nap;
-  local.warSince = snap.warSince;
+  // Armies: replace changed ones, drop those no longer visible.
+  const byId = new Map(snap.full ? [] : local.armies.map((a) => [a.id, a] as const));
+  for (const a of snap.armies) byId.set(a.id, a);
+  local.armies = snap.armyIds.map((id) => byId.get(id)).filter((a): a is Army => !!a);
+  // Nations: changed ones only.
+  if (snap.full || local.nations.length !== snap.nationCount) local.nations = new Array(snap.nationCount);
+  for (const n of snap.nations) local.nations[n.id] = n;
+  // Diplomacy matrices from sparse lists.
+  const N = snap.nationCount;
+  const rel: Relation[][] = Array.from({ length: N }, () => new Array<Relation>(N).fill('peace'));
+  for (let i = 0; i < snap.wars.length; i += 2) rel[snap.wars[i]][snap.wars[i + 1]] = rel[snap.wars[i + 1]][snap.wars[i]] = 'war';
+  local.relations = rel;
+  const row = Array.from({ length: N }, () => new Array<boolean>(N).fill(false));
+  const sv = Array.from({ length: N }, () => new Array<boolean>(N).fill(false));
+  const nap = Array.from({ length: N }, () => new Array<number>(N).fill(0));
+  for (const [a, b, r, v, p] of snap.treaties) {
+    row[a][b] = !!r;
+    sv[a][b] = !!v;
+    nap[a][b] = p;
+  }
+  local.rightOfWay = row;
+  local.sharedVision = sv;
+  local.nap = nap;
+  const ws = Array.from({ length: N }, () => new Array<number>(N).fill(-1e9));
+  for (const [a, b, t] of snap.warSince) ws[a][b] = ws[b][a] = t;
+  local.warSince = ws;
   local.coalitions = snap.coalitions;
   local.proposals = snap.proposals;
   if (snap.full) {

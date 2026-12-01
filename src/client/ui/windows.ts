@@ -69,7 +69,7 @@ export function researchWindow(ui: UICtx, arg?: { cat?: ResearchCategory }): HTM
       const reason = !chk!.ok ? chk!.reason! : nat.research.length >= slots ? 'All research slots are busy' : null;
       card.append(
         h('div', null, costEl(next.cost, nat.res), h('span', { class: 'cost' }, ` ⏱${durationText(researchDuration(s, me, next), ui.session.tps)}`)),
-        next.prereqs.length ? h('div', { class: 'tiny muted' }, 'Needs: ' + next.prereqs.map((p) => RESEARCH_BY_ID[p]?.name ?? p).join(', ')) : '',
+        next.prereqs.length ? h('div', { class: 'tiny muted' }, 'Needs: ' + next.prereqs.map((p) => (nat.done.includes(p) ? '✓ ' : '') + (RESEARCH_BY_ID[p]?.name ?? p)).join(', ')) : '',
         actionButton(ui, reason && !chk!.ok ? chk!.reason! : `Research ${['', 'I', 'II', 'III', 'IV', 'V'][next.level]}`, reason, () => ui.send({ type: 'research', node: next.id }, `Researching ${next.name}`), 'small'),
       );
     } else if (job) card.append(h('div', { class: 'small' }, 'In progress…'));

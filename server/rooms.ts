@@ -114,6 +114,7 @@ export class Room {
   /** Last log sequence number applied (persisted with snapshots). */
   seq = 0;
   private queue: Queued[] = [];
+  private mapJson: string | null = null;
   private acc = 0;
   private serverTicks = 0;
   /** Sink for log entries (set by the store to append to disk). */
@@ -230,7 +231,10 @@ export class Room {
     // Reconnect restores the same country, orders, queues and fog: everything lives in the authoritative state.
     if (nation >= 0) applyEntry(s, this.record({ t: s.tick, k: 'touch', n: nation }));
     const snapshot = buildSnapshot(s, nation, cache);
-    this.sendRaw(this.clients.get(clientId)!, JSON.stringify({ type: 'joined', gameId: this.id, nation, token, tps: this.tps, map: s.map, snapshot: { ...snapshot, full: true } }));
+    // The static map is large: serialise it once per room.
+    this.mapJson ??= JSON.stringify(s.map);
+    const head = JSON.stringify({ type: 'joined', gameId: this.id, nation, token, tps: this.tps });
+    this.sendRaw(this.clients.get(clientId)!, `${head.slice(0, -1)},"map":${this.mapJson},"snapshot":${JSON.stringify({ ...snapshot, full: true })}}`);
     return { clientId, nation };
   }
 

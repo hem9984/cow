@@ -59,4 +59,4 @@ export const RES_NAMES: Record<ResKey, string> = {
 /** Base daily production of a province's main resource. */
 export const BASE_PRODUCTION = { rural: 70, city: 150 };
 export const BASE_MONEY = { rural: 30, city: 130, capital: 220 };
-export const BASE_MANPOWER = { rural: 22, city: 65 };
+export const BASE_MANPOWER = { rural: 26, city: 72 };

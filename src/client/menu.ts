@@ -1,6 +1,6 @@
 import { createGame, type CreateOptions } from '../sim/setup';
 import { DOCTRINES, DOCTRINE_IDS, type DoctrineId } from '../sim/data/doctrines';
-import { SCENARIOS, SCENARIO_BY_ID, VICTORY_MODE_NAMES, type VictoryMode } from '../sim/data/scenarios';
+import { SCENARIOS, SCENARIO_BY_ID, VICTORY_MODE_NAMES, validateVictory, type VictoryMode } from '../sim/data/scenarios';
 import { SPEED_NAMES } from '../sim/constants';
 import type { Difficulty, GameSettings, GameState, MapData, SpeedPreset } from '../sim/types';
 import { nationStars, provinceCount, totalStars } from '../sim/util';
@@ -265,8 +265,8 @@ function newGameScreen(): void {
                 try {
                   const opts = finalizeVictory(form.read());
                   const st = createGame({ ...opts, name: 'Single-player' });
-                  const total = totalStars(st);
-                  if (st.settings.victory.starThreshold > total) throw new Error(`Star threshold exceeds the ${total} stars on this map`);
+                  const problem = validateVictory(st.settings, totalStars(st));
+                  if (problem) throw new Error(problem);
                   pickNationScreen(st);
                 } catch (e) {
                   err.textContent = (e as Error).message;
@@ -698,21 +698,22 @@ function openSocket(hello: Record<string, unknown>): Promise<{ ws: WebSocket; ms
 }
 
 export function stateFromSnapshot(map: MapData, snap: Snapshot): GameState {
+  // Matrices, nations and armies are filled in by applySnapshot().
   return {
     version: 2,
     matchId: snap.matchId,
-    settings: snap.settings,
+    settings: snap.settings!,
     map,
     tick: snap.tick,
     rng: 0,
     nextId: 0,
     provinces: map.cells.map(() => null),
-    nations: snap.nations,
+    nations: [],
     armies: [],
-    relations: snap.relations,
-    rightOfWay: snap.rightOfWay,
-    sharedVision: snap.sharedVision,
-    nap: snap.nap,
+    relations: [],
+    rightOfWay: [],
+    sharedVision: [],
+    nap: [],
     coalitions: [],
     proposals: [],
     events: [],
@@ -721,7 +722,7 @@ export function stateFromSnapshot(map: MapData, snap: Snapshot): GameState {
     market: snap.market,
     over: snap.over,
     winner: snap.winner,
-    warSince: snap.warSince,
+    warSince: [],
     cmdSeen: {},
     reports: [],
   };

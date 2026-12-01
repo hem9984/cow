@@ -186,12 +186,22 @@ export function isStealthy(a: Army): boolean {
   return a.units.length > 0 && a.units.every((u) => UNITS[u.type].stealth);
 }
 
+const armyCells = new WeakMap<Army, { x: number; y: number; cell: number }>();
+/** Nearest cell to an army's position (memoised until it moves). */
+export function armyCell(s: GameState, a: Army): number {
+  const m = armyCells.get(a);
+  if (m && m.x === a.x && m.y === a.y) return m.cell;
+  const cell = nearestCell(s, a.x, a.y);
+  armyCells.set(a, { x: a.x, y: a.y, cell });
+  return cell;
+}
+
 /** Whether nation `n` can see army `a` given its visible cells. */
 export function armyVisible(s: GameState, n: number, a: Army, vis: Uint8Array, own: Set<number>, allowSpectator = true): boolean {
   if (own.has(a.owner) || s.over) return true;
   if (n < 0 || !s.nations[n]?.alive) return allowSpectator;
   if (a.carriedBy !== undefined) return false; // cargo is hidden inside its fleet
-  if (!vis[nearestCell(s, a.x, a.y)]) return false;
+  if (!vis[armyCell(s, a)]) return false;
   if (isStealthy(a)) return subDetected(s, own, a);
   return true;
 }
