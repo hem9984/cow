@@ -38,6 +38,15 @@ export function moveSpeed(s: GameState, a: Army, toCell: number): number {
  * (not including the starting cell) or null when unreachable.
  */
 export function findPath(s: GameState, a: Army, target: number, maxNodes = 6000): number[] | null {
+  // Land armies march when they can and only board transports when no land route exists.
+  if (a.domain === 'land' && !a.embarked && s.map.cells[a.cell].land && s.map.cells[target].land) {
+    const overland = search(s, a, target, maxNodes, false);
+    if (overland) return overland;
+  }
+  return search(s, a, target, maxNodes, true);
+}
+
+function search(s: GameState, a: Army, target: number, maxNodes: number, allowSea: boolean): number[] | null {
   const cells = s.map.cells;
   const start = a.cell;
   if (start === target) return [];
@@ -80,6 +89,7 @@ export function findPath(s: GameState, a: Army, target: number, maxNodes = 6000)
           if (!cv.land) cost = (d / TRANSPORT_SPEED) * GAME_HOUR + GAME_HOUR * 0.5;
           else cost = (d / (base * landSpeedFactor(s, a.owner, nb))) * GAME_HOUR;
         } else {
+          if (!allowSea) continue;
           cost = (d / TRANSPORT_SPEED) * GAME_HOUR;
           if (cv.land) cost += EMBARK_DELAY * 1.5; // embarking is slow; prefer land routes
         }

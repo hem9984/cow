@@ -399,3 +399,21 @@ describe('doctrines', () => {
     expect(applyCommand(s, 0, { type: 'setDoctrine', doctrine: 'mechanized' }).ok).toBe(false);
   });
 });
+
+describe('pathfinding', () => {
+  it('land armies march overland instead of boarding ships when a land route exists', () => {
+    const s = quiet(createGame({ seed: 2024, nations: 8, mapSize: 'small' }));
+    let checked = 0;
+    for (const p of s.provinces) {
+      if (!p || p.owner !== 0) continue;
+      const army = makeArmy(s, 0, s.nations[0].capital, [makeUnit('infantry')]);
+      const path = findPath(s, army, p.id);
+      if (path) {
+        expect(path.every((c) => s.map.cells[c].land)).toBe(true);
+        checked++;
+      }
+      s.armies = s.armies.filter((a) => a !== army);
+    }
+    expect(checked).toBeGreaterThan(10);
+  });
+});
