@@ -1,4 +1,5 @@
 import { createGame } from '../sim/setup';
+import { DOCTRINES, DOCTRINE_IDS, type DoctrineId } from '../sim/data/doctrines';
 import type { Difficulty, GameSettings, GameState, MapData } from '../sim/types';
 import { nationVP, provinceCount } from '../sim/util';
 import type { Snapshot } from '../sim/view';
@@ -212,8 +213,16 @@ function previewCellAt(canvas: HTMLCanvasElement, map: MapData, e: MouseEvent): 
   return best;
 }
 
+function doctrinePicker(): { el: HTMLElement; value: () => DoctrineId } {
+  const sel = h('select', null, ...DOCTRINE_IDS.map((d) => h('option', { value: d }, DOCTRINES[d].name))) as HTMLSelectElement;
+  const desc = h('span', { class: 'small muted' }, DOCTRINES[sel.value as DoctrineId].summary);
+  sel.addEventListener('change', () => (desc.textContent = DOCTRINES[sel.value as DoctrineId].summary));
+  return { el: h('div', { class: 'row', style: 'margin-top:10px' }, h('b', null, 'Doctrine:'), sel, desc), value: () => sel.value as DoctrineId };
+}
+
 function pickNationScreen(st: GameState): void {
   let selected = -1;
+  const doctrine = doctrinePicker();
   const canvas = h('canvas', { class: 'preview' }) as HTMLCanvasElement;
   const list = h('div', { class: 'nation-list' });
   const startBtn = h('button', { class: 'primary', disabled: true }, 'Start game') as HTMLButtonElement;
@@ -246,6 +255,7 @@ function pickNationScreen(st: GameState): void {
     const nat = st.nations[selected];
     nat.ai = false;
     nat.player = localStorage.getItem(NAME_KEY) || 'Commander';
+    nat.doctrine = doctrine.value();
     deleteSave();
     const sess = new LocalSession(st, selected);
     sess.save();
@@ -256,7 +266,7 @@ function pickNationScreen(st: GameState): void {
       'div',
       null,
       header(),
-      h('div', { class: 'card' }, h('h3', null, 'Choose your nation'), canvas, h('div', { style: 'margin-top:10px' }, list)),
+      h('div', { class: 'card' }, h('h3', null, 'Choose your nation'), canvas, h('div', { style: 'margin-top:10px' }, list), doctrine.el),
       h('div', { class: 'row' }, h('button', { onclick: newGameScreen }, '← Back'), startBtn),
     ),
   );
@@ -415,6 +425,7 @@ async function joinScreen(gameId: string): Promise<void> {
     return lobbyScreen();
   }
   let selected = -1;
+  const doctrine = doctrinePicker();
   const canvas = h('canvas', { class: 'preview' }) as HTMLCanvasElement;
   const list = h('div', { class: 'nation-list' });
   const joinBtn = h('button', { class: 'primary', disabled: true }, 'Join game') as HTMLButtonElement;
@@ -445,14 +456,14 @@ async function joinScreen(gameId: string): Promise<void> {
   });
   joinBtn.onclick = () => {
     const name = (localStorage.getItem(NAME_KEY) || '').trim() || 'Commander';
-    connect({ type: 'join', gameId, nation: selected, name });
+    connect({ type: 'join', gameId, nation: selected, name, doctrine: doctrine.value() });
   };
   show(
     h(
       'div',
       null,
       header(),
-      h('div', { class: 'card' }, h('h3', null, `${info.name} — day ${info.day}: choose your nation`), canvas, h('div', { style: 'margin-top:10px' }, list)),
+      h('div', { class: 'card' }, h('h3', null, `${info.name} — day ${info.day}: choose your nation`), canvas, h('div', { style: 'margin-top:10px' }, list), doctrine.el),
       h('div', { class: 'row' }, h('button', { onclick: lobbyScreen }, '← Back'), joinBtn),
     ),
   );

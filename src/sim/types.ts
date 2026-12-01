@@ -214,6 +214,8 @@ export interface Nation {
   eliminatedAt: number;
   /** Resources currently in shortage (stockpile exhausted). */
   shortage: ResKey[];
+  /** Military doctrine (nation-wide bonuses). */
+  doctrine?: 'mechanized' | 'defensive' | 'mobilization' | 'industrial';
 }
 
 export type Difficulty = 'easy' | 'normal' | 'hard';
@@ -355,7 +357,8 @@ export type Command =
   | { type: 'hireSpy' }
   | { type: 'spyAssign'; spy: number; cell: number; mission: Spy['mission'] }
   | { type: 'spyRecall'; spy: number }
-  | { type: 'chat'; to: number; text: string };
+  | { type: 'chat'; to: number; text: string }
+  | { type: 'setDoctrine'; doctrine: string };
 
 export interface CommandResult {
   ok: boolean;

@@ -3,6 +3,7 @@ import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/pro
 import { join } from 'node:path';
 import type { WebSocket } from 'ws';
 import { applyCommand } from '../src/sim/commands';
+import { DOCTRINE_IDS, type DoctrineId } from '../src/sim/data/doctrines';
 import { GAME_DAY } from '../src/sim/constants';
 import { createGame, deserializeState, serializeState } from '../src/sim/setup';
 import { step, touchPlayer } from '../src/sim/tick';
@@ -111,6 +112,7 @@ export class Room {
       this.players.set(token, { nation, name });
       nat.player = name;
       nat.ai = false;
+      if (DOCTRINE_IDS.includes(msg.doctrine as DoctrineId)) nat.doctrine = msg.doctrine as DoctrineId;
       touchPlayer(s, nation);
       this.dirty = true;
     } else if (msg.type !== 'spectate') return { error: 'Bad request' };

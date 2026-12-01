@@ -8,6 +8,7 @@ import {
   STACK_SOFT_CAP,
 } from './constants';
 import { terrainDefenseFor } from './data/terrain';
+import { doctrineOf } from './data/doctrines';
 import { UNITS, levelMult, unitMaxHp } from './data/units';
 import { findPath, moveSpeed, armyBaseSpeed } from './path';
 import { stateRandom } from './rng';
@@ -100,6 +101,7 @@ function shares(t: Army): Record<DmgClass, number> {
 export function rawDamage(s: GameState, src: Army, tgt: Army, mode: 'atk' | 'def', filter?: (u: Unit) => boolean): number {
   const sh = shares(tgt);
   const terrain = s.map.cells[src.cell].terrain;
+  const doc = src.owner >= 0 ? doctrineOf(s.nations[src.owner]) : null;
   let total = 0;
   let n = 0;
   for (const u of src.units) {
@@ -115,6 +117,7 @@ export function rawDamage(s: GameState, src: Army, tgt: Army, mode: 'atk' | 'def
     const max = d.hp * levelMult(u.level);
     v *= levelMult(u.level) * (0.6 + 0.4 * clamp(u.hp / max, 0, 1));
     if (d.domain === 'land' && !src.embarked) v *= d.terrain?.[terrain] ?? 1;
+    if (doc) v *= (mode === 'atk' ? doc.attack?.[d.category] : doc.defense?.[d.category]) ?? 1;
     total += v;
     n++;
   }

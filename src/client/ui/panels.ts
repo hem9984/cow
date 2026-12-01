@@ -1,7 +1,7 @@
 import { BUILDINGS, BUILDING_TYPES, buildingCost, buildingTime } from '../../sim/data/buildings';
 import { TERRAIN, RES_NAMES } from '../../sim/data/terrain';
 import { UNITS, UNIT_TYPES, levelMult, unitMaxHp, upgradeCost } from '../../sim/data/units';
-import { canBuild, canRecruit, moraleTarget, provinceOutput, unitBuildTime } from '../../sim/economy';
+import { buildingCostFor, unitCost, canBuild, canRecruit, moraleTarget, provinceOutput, unitBuildTime } from '../../sim/economy';
 import { GAME_HOUR } from '../../sim/constants';
 import { pathTime } from '../../sim/path';
 import type { Army, GameState, Resources, UnitType } from '../../sim/types';
@@ -116,7 +116,7 @@ export function provincePanel(ui: UICtx, cell: number): HTMLElement {
       }
       const chk = canBuild(s, me, cell, b);
       if (!lvl && !chk.ok && (chk.reason === 'Cities only' || chk.reason === 'Coastal provinces only')) continue;
-      const cost = buildingCost(b, chk.level);
+      const cost = buildingCostFor(s, me, b, chk.level);
       grid.append(
         h(
           'div',
@@ -179,7 +179,7 @@ export function provincePanel(ui: UICtx, cell: number): HTMLElement {
             'div',
             { class: 'name' },
             h('div', null, `${def.name} `, h('span', { class: 'muted' }, `L${lvl}`)),
-            chk.ok ? h('div', null, costEl(def.cost, nat2.res), h('span', { class: 'cost' }, ` ⏱${durationText(unitBuildTime(s, cell, t))}`)) : h('div', { class: 'cost' }, chk.reason ?? ''),
+            chk.ok ? h('div', null, costEl(unitCost(s, me, t), nat2.res), h('span', { class: 'cost' }, ` ⏱${durationText(unitBuildTime(s, cell, t))}`)) : h('div', { class: 'cost' }, chk.reason ?? ''),
           ),
           h('button', { class: 'small', disabled: !chk.ok, onclick: () => ui.send({ type: 'recruit', cell, unit: t, count: 1 }) }, '+1'),
           h('button', { class: 'small', disabled: !chk.ok, onclick: () => ui.send({ type: 'recruit', cell, unit: t, count: 5 }) }, '+5'),

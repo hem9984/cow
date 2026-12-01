@@ -1,6 +1,7 @@
 import { generateMap } from './mapgen';
 import { Rng } from './rng';
 import { NATION_COLORS, nationName as genNationName } from './data/names';
+import { DOCTRINE_IDS } from './data/doctrines';
 import { STARTING_TECH, UNITS, unitMaxHp } from './data/units';
 import type { Army, GameSettings, GameState, MapData, Nation, Province, Unit, UnitType } from './types';
 import { STATE_VERSION } from './constants';
@@ -79,6 +80,7 @@ export function createGame(settingsIn: Partial<GameSettings> = {}): GameState {
       aggression: rng.range(0.3, 1),
       eliminatedAt: -1,
       shortage: [],
+      doctrine: rng.pick(DOCTRINE_IDS),
     });
   }
 

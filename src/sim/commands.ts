@@ -1,7 +1,8 @@
 import { BUILDINGS, BUILDING_TYPES, buildingCost, buildingTime } from './data/buildings';
 import { UNITS, UNIT_TYPES, levelDay, researchCost, upgradeCost, unitMaxHp } from './data/units';
-import { GAME_HOUR, MAX_CHAT } from './constants';
-import { canBuild, canRecruit, marketTrade, unitBuildTime, primaryBuilding } from './economy';
+import { GAME_DAY, GAME_HOUR, MAX_CHAT } from './constants';
+import { buildingCostFor, canBuild, canRecruit, marketTrade, unitBuildTime, unitCost, primaryBuilding } from './economy';
+import { DOCTRINE_IDS, doctrineOf, type DoctrineId } from './data/doctrines';
 import { airRange, armyRange, isAirborneLand, rebaseAir } from './military';
 import { canSeeArmy } from './vision';
 import { findPath } from './path';
@@ -314,7 +315,7 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       if (!validCell(s, cmd.cell) || !BUILDING_TYPES.includes(cmd.building)) return fail('Invalid building');
       const chk = canBuild(s, n, cmd.cell, cmd.building);
       if (!chk.ok) return fail(chk.reason!);
-      const cost = buildingCost(cmd.building, chk.level);
+      const cost = buildingCostFor(s, n, cmd.building, chk.level);
       const miss = missingRes(nat.res, cost);
       if (miss.length) return fail(costText(miss));
       pay(nat.res, cost);
@@ -326,7 +327,7 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       if (!validCell(s, cmd.cell)) return fail('Invalid province');
       const p = s.provinces[cmd.cell];
       if (!p || p.owner !== n || !p.construction) return fail('Nothing to cancel');
-      refund(nat.res, buildingCost(p.construction.building, p.construction.level), 0.8);
+      refund(nat.res, buildingCostFor(s, n, p.construction.building, p.construction.level), 0.8);
       p.construction = null;
       return OK;
     }
@@ -348,16 +349,16 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       const p = s.provinces[cmd.cell]!;
       const room = 10 - p.queue.length;
       const k = Math.min(count, room);
-      const def = UNITS[cmd.unit];
+      const cost = unitCost(s, n, cmd.unit);
       let made = 0;
       for (let i = 0; i < k; i++) {
-        if (!canAfford(nat.res, def.cost)) break;
-        pay(nat.res, def.cost);
+        if (!canAfford(nat.res, cost)) break;
+        pay(nat.res, cost);
         const t = unitBuildTime(s, cmd.cell, cmd.unit);
         p.queue.push({ unit: cmd.unit, level: nat.tech[cmd.unit]!, remaining: t, total: t });
         made++;
       }
-      if (!made) return fail(costText(missingRes(nat.res, def.cost)));
+      if (!made) return fail(costText(missingRes(nat.res, cost)));
       return OK;
     }
     case 'cancelRecruit': {
@@ -368,7 +369,7 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       const item = p.queue[cmd.index];
       if (!item) return fail('Nothing to cancel');
       p.queue.splice(cmd.index, 1);
-      refund(nat.res, UNITS[item.unit].cost, 0.9);
+      refund(nat.res, unitCost(s, n, item.unit), 0.9);
       return OK;
     }
     case 'research': {
@@ -380,7 +381,7 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       const miss = missingRes(nat.res, rc.cost);
       if (miss.length) return fail(costText(miss));
       pay(nat.res, rc.cost);
-      const t = rc.time * GAME_HOUR;
+      const t = Math.round(rc.time * GAME_HOUR * (doctrineOf(nat)?.research ?? 1));
       nat.research.push({ unit: cmd.unit, level: chk.level, remaining: t, total: t });
       return OK;
     }
@@ -423,6 +424,12 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       return assignSpy(s, n, cmd.spy, cmd.cell, cmd.mission);
     case 'spyRecall':
       return recallSpy(s, n, cmd.spy);
+    case 'setDoctrine': {
+      if (!DOCTRINE_IDS.includes(cmd.doctrine as DoctrineId)) return fail('Unknown doctrine');
+      if (s.tick >= GAME_DAY) return fail('Doctrines can only be changed on day 1');
+      nat.doctrine = cmd.doctrine as DoctrineId;
+      return OK;
+    }
     case 'chat': {
       if (typeof cmd.text !== 'string') return fail('Empty message');
       const text = cmd.text.replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 300);

@@ -2,7 +2,7 @@ import { GAME_DAY, GAME_HOUR, WAR_GRACE_DAYS } from '../constants';
 import { BUILDINGS, buildingCost, NUCLEAR_FACILITY_DAY } from '../data/buildings';
 import { UNITS, researchCost } from '../data/units';
 import { applyCommand, researchAvailable } from '../commands';
-import { canBuild, canRecruit, nationIncome, nationUpkeep, type TradeRes } from '../economy';
+import { buildingCostFor, canBuild, canRecruit, nationIncome, nationUpkeep, unitCost, type TradeRes } from '../economy';
 import { airRange, armyRange } from '../military';
 import { findPath } from '../path';
 import { stateRandom } from '../rng';
@@ -179,7 +179,7 @@ function aiBuild(ctx: Ctx): void {
   const reserve = 500 + ctx.myProvinces.length * 8;
   for (const cand of candidates) {
     if (started >= maxStarts) break;
-    const cost = buildingCost(cand.b, (s.provinces[cand.cell]!.buildings[cand.b] ?? 0) + 1);
+    const cost = buildingCostFor(s, n, cand.b, (s.provinces[cand.cell]!.buildings[cand.b] ?? 0) + 1);
     if (!affordableWithReserve(nat.res, cost, reserve)) continue;
     // Don't build industry if income is badly negative in money.
     if (cand.b === 'industry' && income.money < 50) continue;
@@ -246,15 +246,16 @@ function aiRecruit(ctx: Ctx): void {
     const t = pickUnit(ctx, cell);
     if (!t) continue;
     const def = UNITS[t];
-    if (!canAfford(nat.res, def.cost)) continue;
-    if (!affordableWithReserve(nat.res, def.cost, 150)) continue;
+    const cost = unitCost(s, n, t);
+    if (!canAfford(nat.res, cost)) continue;
+    if (!affordableWithReserve(nat.res, cost, 150)) continue;
     if (cmd(ctx, { type: 'recruit', cell, unit: t, count: 1 })) made++;
   }
   // Emergency militia when a core province is under heavy threat.
   for (const id of ctx.myProvinces) {
     const p = s.provinces[id]!;
     if (p.core !== n || p.queue.length) continue;
-    if (threatAt(ctx, id) > 30 && s.map.cells[id].isCity && canAfford(nat.res, UNITS.militia.cost)) cmd(ctx, { type: 'recruit', cell: id, unit: 'militia', count: 2 });
+    if (threatAt(ctx, id) > 30 && s.map.cells[id].isCity && canAfford(nat.res, unitCost(s, n, 'militia'))) cmd(ctx, { type: 'recruit', cell: id, unit: 'militia', count: 2 });
   }
 }
 

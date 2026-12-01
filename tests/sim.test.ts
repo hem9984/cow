@@ -381,3 +381,21 @@ describe('full AI game', () => {
     expect(s.nations.some((n) => n.stats.provincesCaptured > 0)).toBe(true);
   });
 });
+
+describe('doctrines', () => {
+  it('apply cost, time and production modifiers and lock after day 1', () => {
+    const s = quiet(createGame({ seed: 12, nations: 6, mapSize: 'small' }));
+    const n = s.nations[0];
+    n.doctrine = 'industrial';
+    const incBefore = nationIncome(s, 0).money;
+    expect(applyCommand(s, 0, { type: 'setDoctrine', doctrine: 'mobilization' }).ok).toBe(true);
+    expect(nationIncome(s, 0).manpower).toBeGreaterThan(0);
+    expect(nationIncome(s, 0).money).toBeLessThan(incBefore);
+    const money = n.res.money;
+    applyCommand(s, 0, { type: 'recruit', cell: n.capital, unit: 'infantry', count: 1 });
+    expect(money - n.res.money).toBeCloseTo(102, 0); // 120 * 0.85
+    expect(applyCommand(s, 0, { type: 'setDoctrine', doctrine: 'bogus' }).ok).toBe(false);
+    run(s, GAME_DAY);
+    expect(applyCommand(s, 0, { type: 'setDoctrine', doctrine: 'mechanized' }).ok).toBe(false);
+  });
+});

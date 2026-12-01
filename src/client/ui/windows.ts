@@ -1,8 +1,9 @@
 import { UNITS, UNIT_TYPES, levelDay, researchCost } from '../../sim/data/units';
 import { researchAvailable } from '../../sim/commands';
+import { DOCTRINES, DOCTRINE_IDS, doctrineOf } from '../../sim/data/doctrines';
 import { buyPrice, sellPrice, nationIncome, nationUpkeep, type TradeRes } from '../../sim/economy';
 import { spyCost } from '../../sim/espionage';
-import { MAX_SPIES, GAME_HOUR } from '../../sim/constants';
+import { MAX_SPIES, GAME_DAY, GAME_HOUR } from '../../sim/constants';
 import { proposalLabel, warAllowed, MAX_COALITION } from '../../sim/diplomacy';
 import { standings, victoryTarget } from '../../sim/victory';
 import type { GameEvent, ProposalKind, ResKey, UnitCategory } from '../../sim/types';
@@ -62,7 +63,7 @@ export function researchWindow(ui: UICtx): HTMLElement {
             ? h(
                 'div',
                 null,
-                h('div', null, costEl(rc.cost, nat.res), h('span', { class: 'cost' }, ` ⏱${durationText(rc.time * GAME_HOUR)}`)),
+                h('div', null, costEl(rc.cost, nat.res), h('span', { class: 'cost' }, ` ⏱${durationText(rc.time * GAME_HOUR * (doctrineOf(nat)?.research ?? 1))}`)),
                 h(
                   'button',
                   { class: 'small', style: 'margin-top:4px', disabled: !chk.ok || nat.research.length >= slots, title: chk.reason ?? '', onclick: () => ui.send({ type: 'research', unit: t }, `Researching ${d.name} L${chk.level}`) },
@@ -154,7 +155,7 @@ export function diplomacyWindow(ui: UICtx, focus?: number): HTMLElement {
     }
     const pending = s.proposals.filter((p) => p.from === me && p.to === o.id).map((p) => proposalLabel(p.kind));
     row.append(
-      h('td', null, swatch(o.color), ' ', h('b', null, o.name), h('div', { class: 'small muted' }, o.player ? `Player: ${o.player}${o.ai ? ' (AI controlled)' : ''}` : 'AI', o.coalition ? ` · ${s.coalitions.find((c) => c.id === o.coalition)?.name ?? ''}` : '')),
+      h('td', null, swatch(o.color), ' ', h('b', null, o.name), h('div', { class: 'small muted' }, o.player ? `Player: ${o.player}${o.ai ? ' (AI controlled)' : ''}` : 'AI', o.doctrine ? ` · ${DOCTRINES[o.doctrine].name}` : '', o.coalition ? ` · ${s.coalitions.find((c) => c.id === o.coalition)?.name ?? ''}` : '')),
       h('td', null, o.alive ? String(nationVP(s, o.id)) : '—'),
       h('td', null, !o.alive ? h('span', { class: 'tag' }, 'Eliminated') : ally ? h('span', { class: 'tag ally' }, 'Coalition') : war ? h('span', { class: 'tag war' }, 'War') : h('span', { class: 'tag peace' }, 'Peace')),
       h('td', { class: 'small' }, treaties.join(', ') || '—', pending.length ? h('div', { class: 'muted' }, 'Pending: ' + pending.join(', ')) : null),
@@ -382,7 +383,14 @@ export function economyWindow(ui: UICtx): HTMLElement {
   }
   const notes: HTMLElement[] = [];
   if (nat.shortage.length) notes.push(h('p', { class: 'bad' }, `Shortage of ${nat.shortage.map((k: ResKey) => RES_NAMES[k]).join(', ')}! Units suffer attrition and morale drops. Trade on the market or reduce your army.`));
-  return h('div', null, ...notes, t, h('p', { class: 'small muted' }, `Day ${currentDay(s)}. Production depends on morale and whether provinces are core territory (occupied land yields 30%). Industrial Complexes boost output.`));
+  const doc = doctrineOf(nat);
+  const docEl = h('div', { class: 'card' }, h('b', null, 'Doctrine: '), doc ? `${doc.name} — ${doc.summary}` : 'None');
+  if (s.tick < GAME_DAY) {
+    const sel = h('select', null, ...DOCTRINE_IDS.map((d) => h('option', { value: d }, DOCTRINES[d].name))) as HTMLSelectElement;
+    if (nat.doctrine) sel.value = nat.doctrine;
+    docEl.append(h('div', { class: 'row', style: 'margin-top:6px' }, sel, h('button', { class: 'small', onclick: () => ui.send({ type: 'setDoctrine', doctrine: sel.value }, 'Doctrine changed') }, 'Change (day 1 only)')));
+  }
+  return h('div', null, ...notes, docEl, t, h('p', { class: 'small muted' }, `Day ${currentDay(s)}. Production depends on morale and whether provinces are core territory (occupied land yields 30%). Industrial Complexes boost output.`));
 }
 
 export function helpWindow(): HTMLElement {

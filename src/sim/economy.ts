@@ -1,5 +1,6 @@
 import { GAME_DAY, GAME_HOUR } from './constants';
-import { BUILDINGS, NUCLEAR_FACILITY_DAY } from './data/buildings';
+import { BUILDINGS, NUCLEAR_FACILITY_DAY, buildingCost } from './data/buildings';
+import { doctrineOf } from './data/doctrines';
 import { BASE_MANPOWER, BASE_MONEY, BASE_PRODUCTION } from './data/terrain';
 import { UNITS, levelMult, unitMaxHp } from './data/units';
 import { makeArmy, makeUnit, BASE_PRICES } from './setup';
@@ -25,11 +26,12 @@ export function provinceOutput(s: GameState, p: Province): Resources {
   const coreF = p.core === p.owner ? 1 : 0.3;
   const ind = 1 + 0.2 * (p.buildings.industry ?? 0) + 0.05 * (p.buildings.railway ?? 0);
   const dm = difficultyEconMult(nat);
-  const f = moraleF * coreF * dm;
+  const doc = doctrineOf(nat);
+  const f = moraleF * coreF * dm * (doc?.production ?? 1);
   out[c.resource] += (c.isCity ? BASE_PRODUCTION.city : BASE_PRODUCTION.rural) * f * ind;
   const isCap = nat.capital === p.id;
   out.money += (isCap ? BASE_MONEY.capital : c.isCity ? BASE_MONEY.city : BASE_MONEY.rural) * f * ind;
-  out.manpower += (c.isCity ? BASE_MANPOWER.city : BASE_MANPOWER.rural) * f * (1 + 0.25 * (p.buildings.recruitment ?? 0));
+  out.manpower += ((c.isCity ? BASE_MANPOWER.city : BASE_MANPOWER.rural) * f * (1 + 0.25 * (p.buildings.recruitment ?? 0)) * (doc?.manpower ?? 1)) / (doc?.production ?? 1);
   if (c.isCity) out.goods += 25 * f * ind; // cities always produce some goods
   out.food += (c.isCity ? 30 : 14) * f; // subsistence farming everywhere
   return out;
@@ -216,7 +218,29 @@ export function unitBuildTime(s: GameState, cell: number, type: UnitType): numbe
   const p = s.provinces[cell]!;
   const b = primaryBuilding(type);
   const lvl = b ? (p.buildings[b] ?? 1) : 1;
-  return Math.round(UNITS[type].time * GAME_HOUR * Math.max(0.5, 1 - 0.08 * (lvl - 1)));
+  const doc = doctrineOf(s.nations[p.owner]);
+  const dm = doc?.buildTime?.[UNITS[type].category] ?? 1;
+  return Math.round(UNITS[type].time * GAME_HOUR * Math.max(0.5, 1 - 0.08 * (lvl - 1)) * dm);
+}
+
+/** Unit cost for a nation, after doctrine modifiers. */
+export function unitCost(s: GameState, n: number, type: UnitType): Partial<Resources> {
+  const base = UNITS[type].cost;
+  const m = doctrineOf(s.nations[n])?.cost?.[UNITS[type].category] ?? 1;
+  if (m === 1) return base;
+  const out: Partial<Resources> = {};
+  for (const k of Object.keys(base) as ResKey[]) out[k] = Math.round(base[k]! * m);
+  return out;
+}
+
+/** Building cost for a nation, after doctrine modifiers. */
+export function buildingCostFor(s: GameState, n: number, b: BuildingType, level: number): Partial<Resources> {
+  const base = buildingCost(b, level);
+  const m = doctrineOf(s.nations[n])?.buildingCost?.[b] ?? 1;
+  if (m === 1) return base;
+  const out: Partial<Resources> = {};
+  for (const k of Object.keys(base) as ResKey[]) out[k] = Math.round(base[k]! * m);
+  return out;
 }
 
 export function canRecruit(s: GameState, nation: number, cell: number, type: UnitType): { ok: boolean; reason?: string } {
