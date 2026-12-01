@@ -1,7 +1,8 @@
 import { GAME_HOUR, MAX_SPIES } from './constants';
 import { stateRandom } from './rng';
 import type { CommandResult, GameState, Spy } from './types';
-import { addEvent, newId } from './util';
+import { addEvent, bEff, damageBuilding, newId } from './util';
+import type { BuildingType } from './types';
 
 export function spyCost(count: number): number {
   return Math.round(300 * (1 + count * 0.5));
@@ -9,9 +10,9 @@ export function spyCost(count: number): number {
 
 export function hireSpy(s: GameState, n: number): CommandResult {
   const nat = s.nations[n];
-  if (nat.spies.length >= MAX_SPIES) return { ok: false, error: `Maximum ${MAX_SPIES} spies` };
+  if (nat.spies.length >= MAX_SPIES) return { ok: false, code: 'max_spies', error: `Maximum ${MAX_SPIES} spies` };
   const cost = spyCost(nat.spies.length);
-  if (nat.res.money < cost) return { ok: false, error: 'Not enough money' };
+  if (nat.res.money < cost) return { ok: false, code: 'insufficient', error: 'Not enough money' };
   nat.res.money -= cost;
   nat.spies.push({ id: newId(s), cell: -1, mission: 'intel', arriveAt: 0 });
   return { ok: true };
@@ -20,12 +21,12 @@ export function hireSpy(s: GameState, n: number): CommandResult {
 export function assignSpy(s: GameState, n: number, spyId: number, cell: number, mission: Spy['mission']): CommandResult {
   const nat = s.nations[n];
   const spy = nat.spies.find((x) => x.id === spyId);
-  if (!spy) return { ok: false, error: 'No such spy' };
+  if (!spy) return { ok: false, code: 'no_spy', error: 'No such spy' };
   const p = s.provinces[cell];
-  if (!p) return { ok: false, error: 'Spies can only operate in provinces' };
-  if (!['intel', 'sabotage', 'demoralize', 'counter'].includes(mission)) return { ok: false, error: 'Invalid mission' };
-  if (mission === 'counter' && p.owner !== n) return { ok: false, error: 'Counter-intelligence only in your own provinces' };
-  if (mission !== 'counter' && p.owner === n) return { ok: false, error: 'Choose a foreign province' };
+  if (!p) return { ok: false, code: 'invalid_target', error: 'Spies can only operate in provinces' };
+  if (!['intel', 'sabotage', 'demoralize', 'counter'].includes(mission)) return { ok: false, code: 'invalid', error: 'Invalid mission' };
+  if (mission === 'counter' && p.owner !== n) return { ok: false, code: 'invalid_target', error: 'Counter-intelligence only in your own provinces' };
+  if (mission !== 'counter' && p.owner === n) return { ok: false, code: 'invalid_target', error: 'Choose a foreign province' };
   spy.cell = cell;
   spy.mission = mission;
   spy.arriveAt = s.tick + GAME_HOUR * 2;
@@ -34,7 +35,7 @@ export function assignSpy(s: GameState, n: number, spyId: number, cell: number, 
 
 export function recallSpy(s: GameState, n: number, spyId: number): CommandResult {
   const spy = s.nations[n].spies.find((x) => x.id === spyId);
-  if (!spy) return { ok: false, error: 'No such spy' };
+  if (!spy) return { ok: false, code: 'no_spy', error: 'No such spy' };
   spy.cell = -1;
   return { ok: true };
 }
@@ -72,7 +73,7 @@ export function stepEspionage(s: GameState): void {
         continue;
       }
       const c = s.map.cells[sp.cell];
-      const detect = 0.02 + 0.05 * (counter.get(p.owner + ':' + sp.cell) ?? 0) + 0.02 * (p.buildings.radar ?? 0) + (sp.mission === 'intel' ? 0 : 0.02);
+      const detect = 0.02 + 0.05 * (counter.get(p.owner + ':' + sp.cell) ?? 0) + 0.02 * bEff(p, 'radar') + (sp.mission === 'intel' ? 0 : 0.02);
       if (p.owner >= 0 && stateRandom(s) < detect) {
         lost.push(sp.id);
         addEvent(s, 'spy', `A ${nat.adjective} spy was captured in ${c.name}.`, [nat.id, p.owner], sp.cell);
@@ -84,9 +85,8 @@ export function stepEspionage(s: GameState): void {
           p.construction.remaining += GAME_HOUR * 3;
           addEvent(s, 'spy', `Saboteurs delayed construction in ${c.name}.`, [nat.id, p.owner].filter((x) => x >= 0), sp.cell);
         } else if (keys.length) {
-          const b = keys[Math.floor(stateRandom(s) * keys.length)];
-          p.buildings[b] = (p.buildings[b] ?? 1) - 1;
-          if (!p.buildings[b]) delete p.buildings[b];
+          const b = keys[Math.floor(stateRandom(s) * keys.length)] as BuildingType;
+          damageBuilding(p, b, 40);
           addEvent(s, 'spy', `Saboteurs damaged a building in ${c.name}.`, [nat.id, p.owner].filter((x) => x >= 0), sp.cell);
         } else if (p.queue.length) {
           p.queue[0].remaining += GAME_HOUR * 2;

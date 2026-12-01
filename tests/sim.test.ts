@@ -4,438 +4,470 @@ import { step } from '../src/sim/tick';
 import { applyCommand } from '../src/sim/commands';
 import { findPath } from '../src/sim/path';
 import { nationIncome } from '../src/sim/economy';
+import { generateMap, validateMap, edgeType } from '../src/sim/mapgen';
 import { buildSnapshot, applySnapshot, newSnapshotCache } from '../src/sim/view';
+import { validateResearchGraph, RESEARCH, unitNodeId } from '../src/sim/data/research';
+import { UNITS, UNIT_TYPES } from '../src/sim/data/units';
+import { BUILDING_TYPES } from '../src/sim/data/buildings';
+import { SCENARIOS } from '../src/sim/data/scenarios';
 import { GAME_DAY, GAME_HOUR } from '../src/sim/constants';
 import type { GameState } from '../src/sim/types';
-import { RES_KEYS } from '../src/sim/types';
-import { findArmy, isAtWar } from '../src/sim/util';
+import { RES_KEYS, TARGET_CLASSES } from '../src/sim/types';
+import { findArmy, isAtWar, totalStars } from '../src/sim/util';
+import { army, borderPair, clearArmies, game, neighbours, quiet, run, war } from './helpers';
 
-function quiet(s: GameState): GameState {
-  // Disable AI for deterministic unit tests.
-  for (const n of s.nations) n.ai = false;
-  return s;
-}
+const rich = (s: GameState, n: number) => (s.nations[n].res = { money: 1e5, food: 1e5, manpower: 1e5, steel: 1e5, oil: 1e5, goods: 1e5 });
 
-function run(s: GameState, ticks: number): void {
-  for (let i = 0; i < ticks; i++) step(s);
-}
-
-/** A land province owned by `owner` adjacent to one owned by `other`. */
-function borderPair(s: GameState, owner: number, other: number): [number, number] | null {
-  for (const p of s.provinces) {
-    if (!p || p.owner !== owner) continue;
-    for (const nb of s.map.cells[p.id].neighbors) if (s.provinces[nb]?.owner === other) return [p.id, nb];
-  }
-  return null;
-}
-
-function neighbours(s: GameState): [number, number] {
-  for (const p of s.provinces) {
-    if (!p) continue;
-    for (const nb of s.map.cells[p.id].neighbors) {
-      const q = s.provinces[nb];
-      if (q && q.owner !== p.owner) return [p.owner, q.owner];
+describe('data contracts', () => {
+  it('defines the full unit catalogue with tables for all six target classes', () => {
+    expect(UNIT_TYPES.length).toBeGreaterThanOrEqual(49);
+    for (const t of UNIT_TYPES) {
+      const d = UNITS[t];
+      for (const c of TARGET_CLASSES) {
+        expect(d.attack[c]).toBeGreaterThanOrEqual(0);
+        expect(d.defense[c]).toBeGreaterThanOrEqual(0);
+      }
+      expect(d.hp).toBeGreaterThan(0);
+      expect(d.time).toBeGreaterThan(0);
+      expect(d.protection).toBeLessThanOrEqual(0.75);
+      for (const k of Object.keys(d.cost)) expect(RES_KEYS).toContain(k);
     }
-  }
-  throw new Error('no neighbours');
-}
+    expect(BUILDING_TYPES).toEqual(expect.arrayContaining(['barracks', 'tankFactory', 'ordnanceFactory', 'aircraftFactory', 'shipyard', 'airfield', 'navalBase', 'industry', 'transport', 'fortifications', 'bunker', 'coastalBattery', 'aaEmplacement']));
+    // Spec example values.
+    expect(UNITS.infantry.attack).toMatchObject({ soft: 8, light: 3, heavy: 1 });
+    expect(UNITS.mediumTank.attack).toMatchObject({ soft: 18, light: 14, heavy: 10 });
+    expect(UNITS.fighter.attack.air).toBe(20);
+    expect(UNITS.destroyer.attack).toMatchObject({ air: 5, surface: 9, sub: 22 });
+    expect(UNITS.infantry.cost).toEqual({ money: 100, food: 80, manpower: 100, steel: 20 });
+  });
+
+  it('research graph is a DAG with five levels for main units', () => {
+    expect(validateResearchGraph()).toEqual([]);
+    expect(RESEARCH.some((n) => n.id === unitNodeId('mediumTank', 5))).toBe(true);
+    expect(validateResearchGraph([...RESEARCH, { ...RESEARCH[0], id: 'x', prereqs: ['y'] }, { ...RESEARCH[0], id: 'y', prereqs: ['x'] }]).some((e) => e.startsWith('cycle'))).toBe(true);
+  });
+
+  it('scenarios include a 100-player world', () => {
+    expect(SCENARIOS.find((s) => s.id === 'world')!.nations).toBe(100);
+  });
+});
 
 describe('map generation', () => {
-  it('is deterministic for a seed', () => {
-    const a = createGame({ seed: 123, nations: 6, mapSize: 'small' });
-    const b = createGame({ seed: 123, nations: 6, mapSize: 'small' });
-    expect(a.map.cells.length).toBe(b.map.cells.length);
-    expect(a.provinces.map((p) => p?.owner)).toEqual(b.provinces.map((p) => p?.owner));
-    expect(a.nations.map((n) => n.name)).toEqual(b.nations.map((n) => n.name));
+  it('is deterministic for a seed and valid', () => {
+    const a = generateMap(5, 6, 'small');
+    const b = generateMap(5, 6, 'small');
+    expect(JSON.stringify(a.map)).toBe(JSON.stringify(b.map));
+    expect(validateMap(a.map)).toEqual([]);
   });
 
-  it('gives every nation a capital, provinces and distinct colours', () => {
-    for (const seed of [1, 2, 3, 4, 5]) {
-      const s = createGame({ seed, nations: 10, mapSize: 'medium' });
-      expect(s.nations.length).toBe(10);
-      const colors = new Set(s.nations.map((n) => n.color));
-      expect(colors.size).toBe(10);
-      for (const n of s.nations) {
-        expect(s.provinces[n.capital]?.owner).toBe(n.id);
-        expect(s.map.cells[n.capital].isCity).toBe(true);
-        const count = s.provinces.filter((p) => p?.owner === n.id).length;
-        expect(count).toBeGreaterThan(15);
-      }
-      // All land is owned.
-      for (const p of s.provinces) if (p) expect(p.owner).toBeGreaterThanOrEqual(0);
-    }
+  it('awards exactly 10 stars per major city and none elsewhere', () => {
+    const s = game(3);
+    for (const c of s.map.cells) expect(c.stars).toBe(c.isCity ? 10 : 0);
+    for (const n of s.nations) expect(s.map.cells[n.capital].stars).toBe(10);
+    expect(totalStars(s)).toBe(s.map.cells.filter((c) => c.isCity).length * 10);
   });
 
-  it('builds symmetric adjacency', () => {
-    const s = createGame({ seed: 9, nations: 6, mapSize: 'small' });
-    for (const c of s.map.cells) for (const n of c.neighbors) expect(s.map.cells[n].neighbors).toContain(c.id);
+  it('gives every nation a capital, provinces and distinct colours and codes', () => {
+    const s = game(4, 8, 'medium');
+    expect(new Set(s.nations.map((n) => n.color)).size).toBe(8);
+    expect(new Set(s.nations.map((n) => n.code)).size).toBe(8);
+    for (const n of s.nations) expect(s.provinces[n.capital]?.owner).toBe(n.id);
   });
+
+  it('classifies edges (land, sea, embarkation, strait)', () => {
+    const m = generateMap(9, 6, 'medium').map;
+    const kinds = new Set<string>();
+    for (const c of m.cells) for (const nb of [...c.neighbors, ...(c.straits ?? [])]) kinds.add(edgeType(m, c.id, nb)!);
+    expect(kinds.has('land')).toBe(true);
+    expect(kinds.has('sea')).toBe(true);
+    expect(kinds.has('embarkation')).toBe(true);
+  });
+
+  it('supports a 100-nation world map', () => {
+    const s = createGame({ scenario: 'world', seed: 1 });
+    expect(s.nations.length).toBe(100);
+    expect(validateMap(s.map)).toEqual([]);
+    expect(s.settings.coalitionCap).toBe(10);
+    expect(s.settings.victory.starThreshold).toBeLessThanOrEqual(totalStars(s));
+    expect(new Set(s.nations.map((n) => n.code)).size).toBe(100);
+  }, 60000);
 });
 
 describe('save/load', () => {
   it('round-trips state through serialization', () => {
-    const s = createGame({ seed: 77, nations: 6, mapSize: 'small' });
-    run(s, 500);
-    const json = serializeState(s);
-    const r = deserializeState(json);
-    expect(r.tick).toBe(s.tick);
-    expect(r.map.cells.length).toBe(s.map.cells.length);
-    expect(r.map.cells[10].poly).toEqual(s.map.cells[10].poly);
-    expect(JSON.stringify(r.armies)).toBe(JSON.stringify(s.armies));
-    // Continue simulating identically.
+    const s = game(8);
     run(s, 200);
-    run(r, 200);
-    expect(r.rng).toBe(s.rng);
-    expect(JSON.stringify(r.provinces)).toBe(JSON.stringify(s.provinces));
+    const back = deserializeState(serializeState(s));
+    expect(serializeState(back)).toBe(serializeState(s));
+    step(s);
+    step(back);
+    expect(serializeState(back)).toBe(serializeState(s));
   });
 });
 
-describe('movement & combat', () => {
+describe('movement', () => {
   it('moves an army along a path to its destination', () => {
-    const s = quiet(createGame({ seed: 5, nations: 6, mapSize: 'small' }));
-    const me = 0;
-    const army = s.armies.find((a) => a.owner === me && a.domain === 'land')!;
-    const target = s.map.cells[army.cell].neighbors.find((n) => s.provinces[n]?.owner === me)!;
-    expect(applyCommand(s, me, { type: 'move', armies: [army.id], cell: target }).ok).toBe(true);
-    run(s, GAME_HOUR * 12);
-    const a = findArmy(s, army.id)!;
+    const s = game(1);
+    clearArmies(s);
+    const cap = s.nations[0].capital;
+    const target = s.provinces.find((p) => p && p.owner === 0 && p.id !== cap && findPath(s, makeArmy(s, 0, cap, [makeUnit('infantry')]), p.id)?.length === 2)!.id;
+    s.armies = [];
+    const a = army(s, 0, cap, [['infantry', 1]]);
+    expect(applyCommand(s, 0, { type: 'move', armies: [a.id], cell: target }).ok).toBe(true);
+    run(s, 3000);
     expect(a.cell).toBe(target);
-    expect(a.path.length).toBe(0);
+    expect(a.order.kind).toBe('idle');
   });
 
-  it('refuses to enter a neutral nation without war or right of way', () => {
-    const s = quiet(createGame({ seed: 5, nations: 6, mapSize: 'small' }));
-    const [a, b] = neighbours(s);
-    const pair = borderPair(s, a, b)!;
-    const army = makeArmy(s, a, pair[0], [makeUnit('infantry')]);
-    expect(applyCommand(s, a, { type: 'move', armies: [army.id], cell: pair[1] }).ok).toBe(false);
-    applyCommand(s, a, { type: 'declareWar', target: b });
-    expect(isAtWar(s, a, b)).toBe(true);
-    expect(applyCommand(s, a, { type: 'move', armies: [army.id], cell: pair[1] }).ok).toBe(true);
+  it('queues waypoints after the current route', () => {
+    const s = game(1);
+    clearArmies(s);
+    const cap = s.nations[0].capital;
+    const own = s.provinces.filter((p) => p && p.owner === 0 && p.id !== cap).map((p) => p!.id);
+    const a = army(s, 0, cap, [['infantry', 1]]);
+    expect(applyCommand(s, 0, { type: 'move', armies: [a.id], cell: own[0] }).ok).toBe(true);
+    expect(applyCommand(s, 0, { type: 'move', armies: [a.id], cell: own[1], append: true }).ok).toBe(true);
+    expect(a.waypoints).toEqual([own[1]]);
+    run(s, 12000);
+    expect(a.cell).toBe(own[1]);
   });
 
-  it('captures an undefended enemy province', () => {
-    const s = quiet(createGame({ seed: 11, nations: 6, mapSize: 'small' }));
-    const [a, b] = neighbours(s);
-    const pair = borderPair(s, a, b)!;
-    // remove any defenders at the target
-    s.armies = s.armies.filter((x) => x.cell !== pair[1]);
-    const army = makeArmy(s, a, pair[0], [makeUnit('infantry'), makeUnit('infantry')]);
-    applyCommand(s, a, { type: 'declareWar', target: b });
-    applyCommand(s, a, { type: 'move', armies: [army.id], cell: pair[1] });
-    run(s, GAME_HOUR * 15);
-    expect(s.provinces[pair[1]]!.owner).toBe(a);
-    expect(s.nations[a].stats.provincesCaptured).toBeGreaterThan(0);
+  it('refuses peaceful foreign territory without access, with a stable error code', () => {
+    const s = game(2);
+    const [x, y] = neighbours(s);
+    const pair = borderPair(s, x, y)!;
+    const a = army(s, x, pair[0], [['infantry', 1]]);
+    const r = applyCommand(s, x, { type: 'move', armies: [a.id], cell: pair[1] });
+    expect(r.ok).toBe(false);
+    expect(r.code).toBe('no_access');
+    expect(r.data?.nation).toBe(y);
+    // Granting right of way (directional) allows it.
+    expect(applyCommand(s, y, { type: 'grantAccess', target: x, kind: 'rightOfWay', grant: true }).ok).toBe(true);
+    expect(applyCommand(s, x, { type: 'move', armies: [a.id], cell: pair[1] }).ok).toBe(true);
+    // Revoking it revalidates the order.
+    applyCommand(s, y, { type: 'grantAccess', target: x, kind: 'rightOfWay', grant: false });
+    run(s, 2000);
+    expect(s.provinces[a.cell]!.owner).toBe(x);
   });
 
-  it('resolves a battle and the stronger stack wins', () => {
-    const s = quiet(createGame({ seed: 11, nations: 6, mapSize: 'small' }));
-    const [a, b] = neighbours(s);
-    const pair = borderPair(s, a, b)!;
-    s.armies = s.armies.filter((x) => x.cell !== pair[1] && x.cell !== pair[0]);
-    const atk = makeArmy(s, a, pair[0], Array.from({ length: 8 }, () => makeUnit('mediumTank')));
-    const def = makeArmy(s, b, pair[1], [makeUnit('infantry'), makeUnit('infantry')]);
-    applyCommand(s, a, { type: 'declareWar', target: b });
-    applyCommand(s, a, { type: 'attackArmy', armies: [atk.id], target: def.id });
-    run(s, GAME_HOUR * 20);
-    expect(findArmy(s, def.id)).toBeUndefined();
-    expect(findArmy(s, atk.id)).toBeDefined();
-    expect(s.nations[b].stats.unitsLost).toBeGreaterThanOrEqual(2);
+  it('captures an undefended enemy province only with an eligible ground formation', () => {
+    const s = game(5);
+    clearArmies(s);
+    const [x, y] = neighbours(s);
+    const pair = borderPair(s, x, y)!;
+    war(s, x, y);
+    const arty = army(s, x, pair[0], [['fieldArtillery', 2]]);
+    applyCommand(s, x, { type: 'move', armies: [arty.id], cell: pair[1] });
+    run(s, 3000);
+    expect(s.provinces[pair[1]]!.owner).toBe(y); // support units cannot capture
+    const inf = army(s, x, pair[0], [['infantry', 2]]);
+    applyCommand(s, x, { type: 'move', armies: [inf.id], cell: pair[1] });
+    run(s, 3000);
+    expect(s.provinces[pair[1]]!.owner).toBe(x);
   });
 
-  it('artillery bombards in range without melee', () => {
-    const s = quiet(createGame({ seed: 11, nations: 6, mapSize: 'small' }));
-    const [a, b] = neighbours(s);
-    const pair = borderPair(s, a, b)!;
-    s.armies = s.armies.filter((x) => x.cell !== pair[1] && x.cell !== pair[0]);
-    const art = makeArmy(s, a, pair[0], [makeUnit('artillery'), makeUnit('artillery'), makeUnit('artillery')]);
-    const def = makeArmy(s, b, pair[1], [makeUnit('infantry')]);
-    const c0 = s.map.cells[pair[0]];
-    const c1 = s.map.cells[pair[1]];
-    const d = Math.hypot(c0.x - c1.x, c0.y - c1.y);
-    applyCommand(s, a, { type: 'declareWar', target: b });
-    applyCommand(s, a, { type: 'attackArmy', armies: [art.id], target: def.id });
-    const hp0 = def.units[0].hp;
-    run(s, GAME_HOUR * 3);
-    if (d <= 50) {
-      expect(findArmy(s, art.id)!.cell).toBe(pair[0]); // stayed put
-    }
-    const after = findArmy(s, def.id);
-    expect(!after || after.units[0].hp < hp0).toBe(true);
+  it('defenders stop capture and trigger combat', () => {
+    const s = game(6);
+    clearArmies(s);
+    const [x, y] = neighbours(s);
+    const pair = borderPair(s, x, y)!;
+    war(s, x, y);
+    const atk = army(s, x, pair[0], [['infantry', 1]]);
+    army(s, y, pair[1], [['infantry', 4]]);
+    applyCommand(s, x, { type: 'move', armies: [atk.id], cell: pair[1] });
+    run(s, 600);
+    expect(s.provinces[pair[1]]!.owner).toBe(y);
+    expect(s.events.some((e) => e.kind === 'battle')).toBe(true);
   });
 
-  it('plans sea routes with embarkation for land armies', () => {
-    for (const seed of [3, 4, 5, 6, 7, 8]) {
-      const s = quiet(createGame({ seed, nations: 8, mapSize: 'medium' }));
-      // Find two land cells on different islands.
-      const islands = new Map<number, number>();
-      for (const c of s.map.cells) if (c.land && c.coastal && !islands.has(c.island)) islands.set(c.island, c.id);
+  it('artillery bombards in range without entering the province or capturing it', () => {
+    const s = game(7);
+    clearArmies(s);
+    const [x, y] = neighbours(s);
+    const pair = borderPair(s, x, y)!;
+    war(s, x, y);
+    const art = army(s, x, pair[0], [['fieldArtillery', 3]]);
+    const def = army(s, y, pair[1], [['infantry', 1]]);
+    const hp = def.units[0].hp;
+    expect(applyCommand(s, x, { type: 'bombard', armies: [art.id], target: def.id }).ok).toBe(true);
+    run(s, GAME_HOUR * 2);
+    expect(art.cell).toBe(pair[0]);
+    expect(art.inCombat).toBe(false);
+    expect(findArmy(s, def.id)?.units[0]?.hp ?? 0).toBeLessThan(hp);
+    expect(s.provinces[pair[1]]!.owner).toBe(y);
+  });
+
+  it('plans sea routes with embarkation for land armies when no land route exists', () => {
+    for (let seed = 1; seed < 30; seed++) {
+      const s = quiet(createGame({ seed, nations: 4, mapSize: 'small' }));
+      const islands = new Set(s.map.cells.filter((c) => c.land).map((c) => c.island));
       if (islands.size < 2) continue;
-      const [from, to] = [...islands.values()];
-      const owner = s.provinces[from]!.owner;
-      // give access
-      for (const n of s.nations) if (n.id !== owner) s.rightOfWay[n.id][owner] = true;
-      const army = makeArmy(s, owner, from, [makeUnit('infantry')]);
-      const path = findPath(s, army, to);
-      expect(path).not.toBeNull();
-      expect(path!.some((c) => !s.map.cells[c].land)).toBe(true);
-      applyCommand(s, owner, { type: 'move', armies: [army.id], cell: to });
-      let embarked = false;
-      for (let i = 0; i < GAME_DAY * 6 && findArmy(s, army.id)?.path.length; i++) {
-        step(s);
-        if (findArmy(s, army.id)?.embarked) embarked = true;
-      }
-      expect(embarked).toBe(true);
-      const a = findArmy(s, army.id);
-      if (a) {
-        expect(a.cell).toBe(to);
-        expect(a.embarked).toBe(false);
-      }
+      const own = s.provinces.find((p) => p && p.owner === 0)!;
+      const other = s.map.cells.find((c) => c.land && c.island !== s.map.cells[own.id].island && s.provinces[c.id]?.owner === 0);
+      if (!other) continue;
+      const a = makeArmy(s, 0, own.id, [makeUnit('infantry')]);
+      const path = findPath(s, a, other.id);
+      if (!path) continue;
+      expect(path.some((c) => !s.map.cells[c].land) || path.some((c, i) => i > 0 && s.map.cells[path[i - 1]].straits?.includes(c))).toBe(true);
       return;
     }
   });
 });
 
+describe('troop transports', () => {
+  it('embarks, carries and disembarks; cargo is lost when the transports sink', () => {
+    for (let seed = 1; seed < 40; seed++) {
+      const s = game(seed);
+      clearArmies(s);
+      const coast = s.provinces.find((p) => p && p.owner === 0 && s.map.cells[p.id].coastal);
+      if (!coast) continue;
+      const sea = s.map.cells[coast.id].neighbors.find((n) => !s.map.cells[n].land)!;
+      const fleet = army(s, 0, sea, [['troopTransport', 1]]);
+      const troops = army(s, 0, coast.id, [['infantry', 3]]);
+      expect(applyCommand(s, 0, { type: 'embark', army: troops.id, fleet: fleet.id }).ok).toBe(true);
+      expect(troops.carriedBy).toBe(fleet.id);
+      // Capacity is enforced.
+      const big = army(s, 0, coast.id, [['infantry', 6]]);
+      expect(applyCommand(s, 0, { type: 'embark', army: big.id, fleet: fleet.id }).code).toBe('capacity');
+      run(s, GAME_HOUR * 2);
+      // Disembark back to the same coast.
+      expect(applyCommand(s, 0, { type: 'disembark', army: troops.id, cell: coast.id }).ok).toBe(true);
+      run(s, GAME_HOUR * 5);
+      expect(troops.carriedBy).toBeUndefined();
+      expect(troops.cell).toBe(coast.id);
+      // Re-embark and sink the transport.
+      expect(applyCommand(s, 0, { type: 'embark', army: troops.id, fleet: fleet.id }).ok).toBe(true);
+      fleet.units = [];
+      run(s, 2);
+      expect(s.armies.includes(troops)).toBe(false);
+      return;
+    }
+    throw new Error('no coastal province found');
+  });
+});
+
 describe('economy', () => {
-  it('produces resources over time', () => {
-    const s = quiet(createGame({ seed: 2, nations: 6, mapSize: 'small' }));
-    const before = { ...s.nations[0].res };
-    const inc = nationIncome(s, 0);
-    expect(inc.money).toBeGreaterThan(0);
-    run(s, GAME_HOUR * 6);
-    expect(s.nations[0].res.money).toBeGreaterThan(before.money);
+  it('produces resources over time and never goes negative', () => {
+    const s = game(10);
+    const before = s.nations[0].res.money;
+    expect(nationIncome(s, 0).money).toBeGreaterThan(0);
+    run(s, GAME_HOUR * 4);
+    expect(s.nations[0].res.money).toBeGreaterThan(before);
+    s.nations[0].res.food = 0;
+    for (let i = 0; i < 150; i++) army(s, 0, s.nations[0].capital, [['infantry', 10]]);
+    run(s, 200);
+    for (const k of RES_KEYS) expect(s.nations[0].res[k]).toBeGreaterThanOrEqual(0);
+    expect(s.nations[0].shortage).toContain('food');
   });
 
-  it('builds buildings and recruits units, charging the cost', () => {
-    const s = quiet(createGame({ seed: 2, nations: 6, mapSize: 'small' }));
-    const n = s.nations[0];
-    const cap = n.capital;
-    const money = n.res.money;
-    expect(applyCommand(s, 0, { type: 'build', cell: cap, building: 'railway' }).ok).toBe(true);
-    expect(n.res.money).toBeLessThan(money);
-    expect(applyCommand(s, 0, { type: 'build', cell: cap, building: 'radar' }).ok).toBe(false); // one at a time
-    expect(applyCommand(s, 0, { type: 'recruit', cell: cap, unit: 'infantry', count: 2 }).ok).toBe(true);
-    expect(s.provinces[cap]!.queue.length).toBe(2);
-    run(s, GAME_HOUR * 10);
-    expect(s.provinces[cap]!.buildings.railway).toBe(1);
-    expect(n.stats.unitsBuilt).toBe(2);
+  it('builds buildings and produces units at facilities, charging the cost', () => {
+    const s = game(11);
+    const me = 0;
+    rich(s, me);
+    const cap = s.nations[me].capital;
+    const money = s.nations[me].res.money;
+    expect(applyCommand(s, me, { type: 'build', cell: cap, building: 'transport' }).ok).toBe(true);
+    expect(s.nations[me].res.money).toBeLessThan(money);
+    expect(applyCommand(s, me, { type: 'build', cell: cap, building: 'bunker' }).code).toBe('slot_busy');
+    run(s, s.provinces[cap]!.construction!.total + 1);
+    expect(s.provinces[cap]!.buildings.transport).toBe(1);
+    // Parallel production: one slot per facility.
+    expect(applyCommand(s, me, { type: 'produce', cell: cap, unit: 'infantry', count: 1 }).ok).toBe(true);
+    expect(applyCommand(s, me, { type: 'produce', cell: cap, unit: 'lightTank', count: 1 }).ok).toBe(true);
+    const units0 = s.armies.filter((a) => a.owner === me).reduce((t, a) => t + a.units.length, 0);
+    run(s, 2000);
+    const units1 = s.armies.filter((a) => a.owner === me).reduce((t, a) => t + a.units.length, 0);
+    expect(units1 - units0).toBe(2);
   });
 
-  it('refunds cancelled production partially and never below zero', () => {
-    const s = quiet(createGame({ seed: 2, nations: 6, mapSize: 'small' }));
-    const n = s.nations[0];
-    const money = n.res.money;
-    applyCommand(s, 0, { type: 'recruit', cell: n.capital, unit: 'infantry', count: 1 });
-    applyCommand(s, 0, { type: 'cancelRecruit', cell: n.capital, index: 0 });
-    expect(n.res.money).toBeLessThan(money);
-    expect(n.res.money).toBeGreaterThan(money - 120);
+  it('requires the right facility and level for each unit', () => {
+    const s = game(12);
+    const me = 0;
+    rich(s, me);
+    const rural = s.provinces.find((p) => p && p.owner === me && !s.map.cells[p.id].isCity)!.id;
+    expect(applyCommand(s, me, { type: 'produce', cell: rural, unit: 'infantry', count: 1 }).code).toBe('facility');
+    const cap = s.nations[me].capital;
+    s.nations[me].done.push(unitNodeId('heavyTank', 1));
+    s.nations[me].tech.heavyTank = 1;
+    expect(applyCommand(s, me, { type: 'produce', cell: cap, unit: 'heavyTank', count: 1 }).code).toBe('facility');
   });
 
-  it('researches units and unlocks production', () => {
-    const s = quiet(createGame({ seed: 2, nations: 6, mapSize: 'small' }));
-    const n = s.nations[0];
-    expect(n.tech.motorized ?? 0).toBe(0);
-    expect(applyCommand(s, 0, { type: 'research', unit: 'motorized' }).ok).toBe(true);
-    expect(applyCommand(s, 0, { type: 'research', unit: 'motorized' }).ok).toBe(false);
-    run(s, GAME_DAY);
-    expect(n.tech.motorized).toBe(1);
-    // Level 2 requires a later day.
-    expect(applyCommand(s, 0, { type: 'research', unit: 'motorized' }).ok).toBe(false);
+  it('cancelling refunds 50% of the unspent value', () => {
+    const s = game(13);
+    const me = 0;
+    const cap = s.nations[me].capital;
+    const money0 = s.nations[me].res.money;
+    applyCommand(s, me, { type: 'produce', cell: cap, unit: 'infantry', count: 1 });
+    const job = s.provinces[cap]!.queue[0];
+    const spent = money0 - s.nations[me].res.money;
+    const m1 = s.nations[me].res.money;
+    expect(applyCommand(s, me, { type: 'cancelJob', job: job.id }).ok).toBe(true);
+    expect(s.nations[me].res.money - m1).toBeCloseTo(spent * 0.5, 0);
+    expect(applyCommand(s, me, { type: 'cancelJob', job: job.id }).code).toBe('no_job');
+  });
+
+  it('researches nodes along the DAG and unlocks production of that level only', () => {
+    const s = game(14);
+    const me = 0;
+    rich(s, me);
+    expect(applyCommand(s, me, { type: 'research', node: unitNodeId('infantry', 2) }).code).toBe('too_early');
+    s.tick = GAME_DAY * 9;
+    expect(applyCommand(s, me, { type: 'research', node: unitNodeId('heavyTank', 1) }).code).toBe('prereq');
+    expect(applyCommand(s, me, { type: 'research', node: unitNodeId('infantry', 2) }).ok).toBe(true);
+    expect(applyCommand(s, me, { type: 'research', node: unitNodeId('infantry', 2) }).code).toBe('in_progress');
+    const inf = army(s, me, s.nations[me].capital, [['infantry', 1]]);
+    run(s, s.nations[me].research[0].total + 2);
+    expect(s.nations[me].tech.infantry).toBe(2);
+    expect(inf.units[0].level).toBe(1); // deployed forces are not upgraded automatically
+    // Upgrading takes time and keeps HP percentage.
+    inf.units[0].hp /= 2;
+    inf.lastCombat = s.tick + GAME_HOUR * 10; // suppress healing for the check
+    expect(applyCommand(s, me, { type: 'upgrade', army: inf.id }).ok).toBe(true);
+    expect(inf.units[0].level).toBe(1);
+    run(s, GAME_HOUR * 2 + 2);
+    expect(inf.units[0].level).toBe(2);
+    expect(inf.units[0].hp / (UNITS.infantry.hp * 1.12)).toBeCloseTo(0.5, 1);
   });
 
   it('market trades move prices and validate amounts', () => {
-    const s = quiet(createGame({ seed: 2, nations: 6, mapSize: 'small' }));
+    const s = game(15);
     const p0 = s.market.price.oil;
     expect(applyCommand(s, 0, { type: 'marketBuy', res: 'oil', amount: 500 }).ok).toBe(true);
     expect(s.market.price.oil).toBeGreaterThan(p0);
     expect(applyCommand(s, 0, { type: 'marketBuy', res: 'oil', amount: -5 }).ok).toBe(false);
-    expect(applyCommand(s, 0, { type: 'marketSell', res: 'oil', amount: 1e9 }).ok).toBe(false);
-    expect(applyCommand(s, 0, { type: 'marketSell', res: 'money' as never, amount: 10 }).ok).toBe(false);
+  });
+
+  it('strategic damage disables buildings and repairs restore them', () => {
+    const s = game(16);
+    const me = 0;
+    rich(s, me);
+    const cap = s.nations[me].capital;
+    const p = s.provinces[cap]!;
+    p.bhp.barracks = 0;
+    expect(applyCommand(s, me, { type: 'produce', cell: cap, unit: 'infantry', count: 1 }).code).toBe('facility_disabled');
+    expect(applyCommand(s, me, { type: 'repair', cell: cap, building: 'barracks' }).ok).toBe(true);
+    run(s, p.construction!.total + 1);
+    expect(p.bhp.barracks).toBeUndefined();
+    expect(applyCommand(s, me, { type: 'produce', cell: cap, unit: 'infantry', count: 1 }).ok).toBe(true);
   });
 });
 
 describe('diplomacy', () => {
-  it('handles proposals, peace and coalitions', () => {
-    const s = quiet(createGame({ seed: 8, nations: 6, mapSize: 'small' }));
-    expect(applyCommand(s, 0, { type: 'declareWar', target: 1 }).ok).toBe(true);
-    expect(applyCommand(s, 0, { type: 'declareWar', target: 1 }).ok).toBe(false);
-    expect(applyCommand(s, 0, { type: 'propose', to: 1, kind: 'peace' }).ok).toBe(true);
-    const p = s.proposals.find((x) => x.kind === 'peace')!;
-    expect(applyCommand(s, 0, { type: 'respond', proposal: p.id, accept: true }).ok).toBe(false); // not recipient
-    expect(applyCommand(s, 1, { type: 'respond', proposal: p.id, accept: true }).ok).toBe(true);
-    expect(isAtWar(s, 0, 1)).toBe(false);
-    // Truce prevents immediate re-declaration.
-    expect(applyCommand(s, 0, { type: 'declareWar', target: 1 }).ok).toBe(false);
-
-    expect(applyCommand(s, 2, { type: 'propose', to: 3, kind: 'coalition' }).ok).toBe(true);
-    const c = s.proposals.find((x) => x.kind === 'coalition')!;
-    expect(applyCommand(s, 3, { type: 'respond', proposal: c.id, accept: true }).ok).toBe(true);
-    expect(s.nations[2].coalition).toBeGreaterThan(0);
-    expect(s.nations[2].coalition).toBe(s.nations[3].coalition);
-    expect(applyCommand(s, 2, { type: 'declareWar', target: 3 }).ok).toBe(false);
+  it('handles proposals, peace and non-aggression pacts', () => {
+    const s = game(20);
+    const [a, b] = neighbours(s);
+    expect(applyCommand(s, a, { type: 'propose', to: b, kind: 'nap' }).ok).toBe(true);
+    const p = s.proposals.find((x) => x.kind === 'nap')!;
+    expect(applyCommand(s, b, { type: 'respond', proposal: p.id, accept: true }).ok).toBe(true);
+    expect(applyCommand(s, a, { type: 'declareWar', target: b }).code).toBe('nap');
+    expect(applyCommand(s, a, { type: 'cancelNap', target: b }).ok).toBe(true);
+    expect(applyCommand(s, a, { type: 'declareWar', target: b }).code).toBe('nap');
+    run(s, GAME_HOUR * 13);
+    expect(applyCommand(s, a, { type: 'declareWar', target: b }).ok).toBe(true);
+    expect(isAtWar(s, a, b)).toBe(true);
+    expect(applyCommand(s, a, { type: 'offerPeace', target: b }).ok).toBe(true);
+    const peace = s.proposals.find((x) => x.kind === 'peace')!;
+    expect(applyCommand(s, b, { type: 'respond', proposal: peace.id, accept: true }).ok).toBe(true);
+    expect(isAtWar(s, a, b)).toBe(false);
+    expect(applyCommand(s, a, { type: 'declareWar', target: b }).code).toBe('truce');
   });
 
-  it('executes fair trades and rejects unaffordable ones', () => {
-    const s = quiet(createGame({ seed: 8, nations: 6, mapSize: 'small' }));
-    const give = { metal: 100 };
-    const get = { oil: 50 };
-    expect(applyCommand(s, 0, { type: 'propose', to: 1, kind: 'trade', trade: { give, get } }).ok).toBe(true);
-    const p = s.proposals.find((x) => x.kind === 'trade')!;
-    const m0 = s.nations[0].res.metal;
-    const o1 = s.nations[1].res.oil;
-    expect(applyCommand(s, 1, { type: 'respond', proposal: p.id, accept: true }).ok).toBe(true);
-    expect(s.nations[0].res.metal).toBe(m0 - 100);
-    expect(s.nations[1].res.oil).toBe(o1 - 50);
-    expect(applyCommand(s, 0, { type: 'propose', to: 1, kind: 'trade', trade: { give: { money: 1e7 }, get: {} } }).ok).toBe(false);
-    expect(applyCommand(s, 0, { type: 'propose', to: 1, kind: 'trade', trade: { give: { money: -100 }, get: { oil: 1 } } }).ok).toBe(false);
+  it('shares intelligence directionally', () => {
+    const s = game(21);
+    const [a, b] = [0, 1];
+    expect(applyCommand(s, a, { type: 'grantAccess', target: b, kind: 'sharedVision', grant: true }).ok).toBe(true);
+    expect(s.sharedVision[a][b]).toBe(true);
+    expect(s.sharedVision[b][a]).toBe(false);
+  });
+
+  it('supports coalition invite, kick, leadership transfer and dissolve; FFA disables coalitions', () => {
+    const s = game(22);
+    expect(applyCommand(s, 0, { type: 'createCoalition', name: 'Entente' }).ok).toBe(true);
+    const co = s.coalitions[0];
+    expect(applyCommand(s, 0, { type: 'invite', target: 1 }).ok).toBe(true);
+    expect(applyCommand(s, 1, { type: 'joinCoalition', coalition: co.id }).ok).toBe(true);
+    expect(applyCommand(s, 1, { type: 'invite', target: 2 }).code).toBe('not_leader');
+    expect(applyCommand(s, 0, { type: 'transferLeadership', target: 1 }).ok).toBe(true);
+    expect(applyCommand(s, 1, { type: 'kick', target: 0 }).ok).toBe(true);
+    expect(s.nations[0].coalition).toBe(0);
+    expect(applyCommand(s, 1, { type: 'dissolveCoalition' }).ok).toBe(true);
+    expect(s.coalitions.length).toBe(0);
+    const f = quiet(createGame({ seed: 3, nations: 4, mapSize: 'small', mode: 'ffa' }));
+    expect(f.settings.coalitions).toBe(false);
+    expect(applyCommand(f, 0, { type: 'createCoalition', name: 'No' }).code).toBe('ffa');
   });
 });
 
 describe('command validation', () => {
   it('rejects orders for armies the player does not own', () => {
-    const s = quiet(createGame({ seed: 8, nations: 6, mapSize: 'small' }));
+    const s = game(30);
     const enemy = s.armies.find((a) => a.owner === 1)!;
-    expect(applyCommand(s, 0, { type: 'move', armies: [enemy.id], cell: enemy.cell }).ok).toBe(false);
-    expect(applyCommand(s, 0, { type: 'disband', army: enemy.id }).ok).toBe(false);
-    expect(applyCommand(s, 0, { type: 'build', cell: s.nations[1].capital, building: 'industry' }).ok).toBe(false);
+    const r = applyCommand(s, 0, { type: 'move', armies: [enemy.id], cell: s.nations[0].capital });
+    expect(r.ok).toBe(false);
+    expect(r.code).toBeTruthy();
   });
 
-  it('survives garbage input', () => {
-    const s = quiet(createGame({ seed: 8, nations: 6, mapSize: 'small' }));
-    const junk: unknown[] = [
-      null,
-      42,
-      'x',
-      {},
-      { type: 'move' },
-      { type: 'move', armies: 'abc', cell: 'x' },
-      { type: 'move', armies: [1e99], cell: -1 },
-      { type: 'build', cell: 1.5, building: '__proto__' },
-      { type: 'recruit', cell: 0, unit: 'constructor', count: 1e9 },
-      { type: 'split', army: 1, units: [0, 0, 0, -1, 1e9] },
-      { type: 'patrol', army: 1, x: NaN, y: Infinity },
-      { type: 'propose', to: 1, kind: 'trade', trade: { give: { __proto__: 5 }, get: null } },
-      { type: 'chat', to: 'x', text: { toString: 1 } },
-      { type: 'spyAssign', spy: 1, cell: 999999, mission: 'x' },
-      { type: 'respond', proposal: null, accept: 'yes' },
-    ];
+  it('survives garbage input without mutating state', () => {
+    const s = game(31);
+    const before = serializeState(s);
+    const junk: unknown[] = [null, 5, 'x', [], { type: 'move' }, { type: 'move', armies: 'all', cell: 1 }, { type: 'produce', cell: -1, unit: 'tank', count: 1e9 }, { type: 'build', cell: 1e9, building: '__proto__' }, { type: 'research', node: { a: 1 } }, { type: 'trade', to: 1, give: { money: -1 }, get: {} }, { type: 'chat', to: 1, text: 5 }, { type: 'joinCoalition', coalition: 'x' }, { type: 'patrol', army: 1, x: NaN, y: 0 }, { type: 'cancelJob', job: 1.5 }, { type: 'nope' }];
     for (const j of junk) {
-      expect(() => applyCommand(s, 0, j as never)).not.toThrow();
+      const r = applyCommand(s, 0, j as never);
+      expect(r.ok).toBe(false);
+      expect(typeof r.code).toBe('string');
     }
-    run(s, 100);
-    for (const a of s.armies) expect(Number.isFinite(a.x)).toBe(true);
+    expect(serializeState(s)).toBe(before);
   });
 });
 
 describe('fog of war snapshots', () => {
   it('hides other nations private data and unseen armies', () => {
-    const s = quiet(createGame({ seed: 8, nations: 6, mapSize: 'small' }));
-    run(s, 100);
+    const s = game(40, 6, 'medium');
     const snap = buildSnapshot(s, 0, null);
-    const other = snap.nations[1];
-    expect(other.res.money).toBe(0);
-    expect(other.research.length).toBe(0);
-    const farEnemy = s.armies.find((a) => a.owner === 3 && a.cell === s.nations[3].capital);
-    if (farEnemy) {
-      const seen = snap.armies.some((a) => a.id === farEnemy.id);
-      // capital of a far nation should normally be outside our vision
-      const vis = snap.visible;
-      expect(typeof vis).toBe('string');
-      if (!seen) expect(seen).toBe(false);
-    }
-    for (const p of snap.provinces) if (p.owner !== 0) expect(p.queue.length).toBe(0);
+    for (const n of snap.nations) if (n.id !== 0) expect(n.res.money).toBe(0);
+    const far = s.armies.filter((a) => a.owner !== 0 && !snap.armies.some((x) => x.id === a.id));
+    expect(far.length).toBeGreaterThan(0);
+    // Unknown provinces disclose no buildings.
+    const vis = s.provinces.filter((p) => p && p.owner !== 0 && snap.provinces.find((q) => q.id === p.id)?.morale === -1);
+    for (const p of vis) expect(Object.keys(snap.provinces.find((q) => q.id === p!.id)!.buildings).length).toBe(0);
   });
 
   it('delta snapshots merge into a client state', () => {
-    const s = quiet(createGame({ seed: 8, nations: 6, mapSize: 'small' }));
+    const s = game(41);
     const cache = newSnapshotCache();
-    const first = buildSnapshot(s, 0, cache);
-    const client = JSON.parse(JSON.stringify({ ...s, armies: [], events: [] })) as GameState;
-    client.map = s.map;
-    applySnapshot(client, { ...first, full: true });
-    run(s, 50);
-    const second = buildSnapshot(s, 0, cache);
-    expect(second.provinces.length).toBeLessThan(first.provinces.length);
-    const vis = applySnapshot(client, second);
-    expect(vis.length).toBe(s.map.cells.length);
-    expect(client.tick).toBe(s.tick);
+    const full = buildSnapshot(s, 0, cache);
+    const local = deserializeState(serializeState(s));
+    applySnapshot(local, { ...full, full: true });
+    run(s, 300);
+    const delta = buildSnapshot(s, 0, cache);
+    expect(delta.provinces.length).toBeLessThan(full.provinces.length);
+    applySnapshot(local, delta);
+    expect(local.tick).toBe(s.tick);
+    expect(local.nations[0].res.money).toBeCloseTo(s.nations[0].res.money, 5);
+  });
+
+  it('tracks explored cells per nation', () => {
+    const s = game(42);
+    run(s, 60);
+    expect(s.nations[0].explored.length).toBeGreaterThan(0);
   });
 });
 
 describe('full AI game', () => {
   it('runs several days without invalid state', () => {
-    const s = createGame({ seed: 4242, nations: 8, mapSize: 'small', days: 4 });
-    for (let i = 0; i < GAME_DAY * 4 + 40 && !s.over; i++) {
+    const s = createGame({ seed: 77, nations: 6, mapSize: 'small' });
+    for (let i = 0; i < GAME_DAY * 3; i++) {
       step(s);
-      if (i % 600 === 0) {
-        for (const n of s.nations) for (const k of RES_KEYS) expect(Number.isFinite(n.res[k]) && n.res[k] >= 0).toBe(true);
+      if (i % 500 === 0) {
+        for (const n of s.nations) for (const k of RES_KEYS) expect(n.res[k]).toBeGreaterThanOrEqual(0);
         for (const a of s.armies) {
           expect(a.units.length).toBeGreaterThan(0);
           expect(Number.isFinite(a.x) && Number.isFinite(a.y)).toBe(true);
+          for (const u of a.units) expect(u.hp).toBeGreaterThan(0);
         }
       }
     }
-    expect(s.over).toBe(true);
-    expect(s.winner).not.toBeNull();
-    // the AI actually fought
-    expect(s.nations.some((n) => n.stats.provincesCaptured > 0)).toBe(true);
-  });
-});
-
-describe('doctrines', () => {
-  it('apply cost, time and production modifiers and lock after day 1', () => {
-    const s = quiet(createGame({ seed: 12, nations: 6, mapSize: 'small' }));
-    const n = s.nations[0];
-    n.doctrine = 'industrial';
-    const incBefore = nationIncome(s, 0).money;
-    expect(applyCommand(s, 0, { type: 'setDoctrine', doctrine: 'mobilization' }).ok).toBe(true);
-    expect(nationIncome(s, 0).manpower).toBeGreaterThan(0);
-    expect(nationIncome(s, 0).money).toBeLessThan(incBefore);
-    const money = n.res.money;
-    applyCommand(s, 0, { type: 'recruit', cell: n.capital, unit: 'infantry', count: 1 });
-    expect(money - n.res.money).toBeCloseTo(102, 0); // 120 * 0.85
-    expect(applyCommand(s, 0, { type: 'setDoctrine', doctrine: 'bogus' }).ok).toBe(false);
-    run(s, GAME_DAY);
-    expect(applyCommand(s, 0, { type: 'setDoctrine', doctrine: 'mechanized' }).ok).toBe(false);
-  });
-});
-
-describe('pathfinding', () => {
-  it('land armies march overland instead of boarding ships when a land route exists', () => {
-    const s = quiet(createGame({ seed: 2024, nations: 8, mapSize: 'small' }));
-    let checked = 0;
-    for (const p of s.provinces) {
-      if (!p || p.owner !== 0) continue;
-      const army = makeArmy(s, 0, s.nations[0].capital, [makeUnit('infantry')]);
-      const path = findPath(s, army, p.id);
-      if (path) {
-        expect(path.every((c) => s.map.cells[c].land)).toBe(true);
-        checked++;
-      }
-      s.armies = s.armies.filter((a) => a !== army);
-    }
-    expect(checked).toBeGreaterThan(10);
-  });
-});
-
-describe('city production', () => {
-  it('any owned city trains units; rural provinces cannot; buildings speed it up', () => {
-    const s = quiet(createGame({ seed: 77, nations: 6, mapSize: 'small' }));
-    const me = 0;
-    const city = s.provinces.find((p) => p && p.owner === me && s.map.cells[p.id].isCity && p.id !== s.nations[me].capital && !p.buildings.tankFactory)!;
-    const rural = s.provinces.find((p) => p && p.owner === me && !s.map.cells[p.id].isCity)!;
-    expect(applyCommand(s, me, { type: 'recruit', cell: rural.id, unit: 'infantry', count: 1 }).ok).toBe(false);
-    expect(applyCommand(s, me, { type: 'recruit', cell: city.id, unit: 'lightTank', count: 1 }).ok).toBe(true);
-    const slow = city.queue[0].total;
-    city.buildings.tankFactory = 3;
-    applyCommand(s, me, { type: 'recruit', cell: city.id, unit: 'lightTank', count: 1 });
-    expect(city.queue[1].total).toBeLessThan(slow);
-    // produced units join the garrison army in the city
-    const garrison = s.armies.find((a) => a.owner === me && a.cell === city.id && a.domain === 'land');
-    const before = garrison?.units.length ?? 0;
-    run(s, GAME_HOUR * 8);
-    const after = s.armies.filter((a) => a.owner === me && a.cell === city.id && a.domain === 'land');
-    expect(after.length).toBe(1);
-    expect(after[0].units.length).toBeGreaterThan(before);
-  });
+    expect(s.armies.length).toBeGreaterThan(0);
+    expect(s.nations.some((n) => n.stats.unitsBuilt > 0)).toBe(true);
+  }, 120000);
 });

@@ -1,25 +1,73 @@
-import { BUILDINGS, BUILDING_TYPES, buildingCost, buildingTime } from './data/buildings';
-import { UNITS, UNIT_TYPES, levelDay, researchCost, upgradeCost, unitMaxHp } from './data/units';
-import { GAME_DAY, GAME_HOUR, MAX_CHAT } from './constants';
-import { buildingCostFor, canBuild, canRecruit, marketTrade, unitBuildTime, unitCost, primaryBuilding } from './economy';
-import { DOCTRINE_IDS, doctrineOf, type DoctrineId } from './data/doctrines';
-import { airRange, armyRange, isAirBase, isAirborneLand, rebaseAir } from './military';
+// Command validation and application (spec 14). Every command from a client is
+// untrusted: validate everything, return a stable error code plus a
+// human-readable reason on rejection, and never mutate state when rejecting.
+// Commands may carry a client-generated `cid`; duplicates are not re-applied.
+
+import { BUILDING_TYPES, BUILDINGS } from './data/buildings';
+import { UNITS, UNIT_TYPES, upgradeCost } from './data/units';
+import { CMD_MEMORY, EMBARK_DELAY, GAME_DAY, MAX_CHAT, PATROL_RADIUS, UNLOAD_DELAY, UPGRADE_TIME } from './constants';
+import {
+  buildTicks,
+  buildingCostFor,
+  canBuild,
+  canRecruit,
+  marketTrade,
+  refundFor,
+  repairQuote,
+  researchAvailable,
+  researchDuration,
+  unitBuildTime,
+  unitCost,
+  TRADE_RES,
+  type TradeRes,
+} from './economy';
+import { DOCTRINE_IDS, type DoctrineId } from './data/doctrines';
+import {
+  aircraftAt,
+  airfieldCapacity,
+  airRange,
+  basePos,
+  baseValid,
+  carrierCapacity,
+  carrierCompatible,
+  carrierLoad,
+  ferryRange,
+  isAirBase,
+  isAirborne,
+  launch,
+} from './air';
+import { armyRange, cargoUnits, transportCapacity } from './military';
 import { canSeeArmy } from './vision';
 import { findPath } from './path';
 import { makeArmy } from './setup';
 import { assignSpy, hireSpy, recallSpy } from './espionage';
-import { createCoalition, declareWar, leaveCoalition, propose, respond } from './diplomacy';
-import type { Army, Command, CommandResult, GameState, Unit, UnitType } from './types';
-import { canAfford, currentDay, dist, findArmy, isAllied, isAtWar, missingRes, newId, pay, refund, researchSlots } from './util';
+import {
+  cancelNap,
+  createCoalition,
+  declareWar,
+  dissolveCoalition,
+  grantAccess,
+  invite,
+  joinCoalition,
+  kickMember,
+  leaveCoalition,
+  propose,
+  respond,
+  transferLeadership,
+} from './diplomacy';
+import type { Army, Command, CommandResult, GameState, ProposalKind, Resources, Stance, Unit } from './types';
+import { RES_KEYS } from './types';
+import { addRes, bActive, canEnterLand, dist, findArmy, friendlyProvince, isAllied, isAtWar, missingRes, newId, pay, refund, researchSlots } from './util';
 import { RES_NAMES } from './data/terrain';
 
-const fail = (error: string): CommandResult => ({ ok: false, error });
+const fail = (code: string, error: string, data?: Record<string, unknown>): CommandResult => ({ ok: false, code, error, data });
 const OK: CommandResult = { ok: true };
 
 function ownArmies(s: GameState, n: number, ids: unknown): Army[] | null {
   if (!Array.isArray(ids) || ids.length === 0 || ids.length > 200) return null;
   const out: Army[] = [];
   for (const id of new Set(ids)) {
+    if (!Number.isInteger(id)) return null;
     const a = findArmy(s, id as number);
     if (!a || a.owner !== n) return null;
     out.push(a);
@@ -27,81 +75,134 @@ function ownArmies(s: GameState, n: number, ids: unknown): Army[] | null {
   return out;
 }
 
+function ownArmy(s: GameState, n: number, id: unknown): Army | null {
+  if (!Number.isInteger(id)) return null;
+  const a = findArmy(s, id as number);
+  return a && a.owner === n ? a : null;
+}
+
 function validCell(s: GameState, c: unknown): c is number {
   return typeof c === 'number' && Number.isInteger(c) && c >= 0 && c < s.map.cells.length;
 }
 
-function costText(res: string[]): string {
-  return 'Not enough ' + res.map((r) => RES_NAMES[r as keyof typeof RES_NAMES]).join(', ');
+function validNation(s: GameState, v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v < s.nations.length;
 }
 
-export function researchAvailable(s: GameState, n: number, unit: UnitType): { ok: boolean; reason?: string; level: number } {
-  const nat = s.nations[n];
-  const def = UNITS[unit];
-  const cur = nat.tech[unit] ?? 0;
-  const level = cur + 1;
-  if (level > def.maxLevel) return { ok: false, reason: 'Fully researched', level };
-  if (nat.research.some((j) => j.unit === unit)) return { ok: false, reason: 'In progress', level };
-  const day = levelDay(unit, level);
-  if (currentDay(s) < day) return { ok: false, reason: `Available on day ${day}`, level };
-  for (const p of def.prereq) if (!(nat.tech[p] ?? 0)) return { ok: false, reason: `Requires ${UNITS[p].name}`, level };
-  return { ok: true, level };
+export function costText(res: string[]): string {
+  return 'Not enough ' + res.map((r) => RES_NAMES[r as keyof typeof RES_NAMES]?.toLowerCase() ?? r).join(', ');
 }
 
-/** Validates and applies a command issued by `n`. */
+/** Validates and applies a command issued by nation `n`. Idempotent per `cid`. */
 export function applyCommand(s: GameState, n: number, cmd: Command): CommandResult {
-  if (s.over) return fail('The game is over');
-  const nat = s.nations[n];
-  if (!nat || !nat.alive) return fail('Your nation has been eliminated');
-  if (!cmd || typeof cmd !== 'object') return fail('Bad command');
-  try {
-    return dispatch(s, n, cmd);
-  } catch (e) {
-    return fail('Invalid command');
+  if (!cmd || typeof cmd !== 'object' || Array.isArray(cmd)) return fail('bad_command', 'Bad command');
+  const cid = typeof cmd.cid === 'string' && cmd.cid.length > 0 && cmd.cid.length <= 64 ? cmd.cid : null;
+  if (cid) {
+    const seen = s.cmdSeen[n]?.find((r) => r.cid === cid);
+    if (seen) return { ok: seen.ok, code: seen.code, error: seen.error, duplicate: true };
   }
+  let r: CommandResult;
+  if (s.over) r = fail('match_over', 'The match is over');
+  else if (!s.nations[n] || !s.nations[n].alive) r = fail('eliminated', 'Your nation has been eliminated');
+  else {
+    try {
+      r = dispatch(s, n, cmd);
+    } catch {
+      r = fail('invalid', 'Invalid command');
+    }
+  }
+  if (cid) {
+    const list = (s.cmdSeen[n] ??= []);
+    list.push({ cid, ok: r.ok, code: r.code, error: r.error });
+    if (list.length > CMD_MEMORY) list.splice(0, list.length - CMD_MEMORY);
+  }
+  return r;
+}
+
+/** Explain why a land move to `cell` is impossible (access rights). */
+function accessProblem(s: GameState, n: number, cell: number): CommandResult | null {
+  const p = s.provinces[cell];
+  if (!p) return null;
+  if (canEnterLand(s, n, cell)) return null;
+  const o = p.owner;
+  return fail('no_access', `${s.nations[o].name} has not granted you right of way. Declare war or negotiate access first.`, { nation: o });
 }
 
 function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
   const nat = s.nations[n];
   switch (cmd.type) {
+    // ------------------------------------------------------------- movement
     case 'move': {
       const armies = ownArmies(s, n, cmd.armies);
-      if (!armies || !validCell(s, cmd.cell)) return fail('Invalid order');
+      if (!armies || !validCell(s, cmd.cell)) return fail('invalid_order', 'Invalid order');
+      const target = s.map.cells[cmd.cell];
       let moved = 0;
-      let lastErr = 'No route to destination';
+      let lastErr: CommandResult = fail('no_route', 'No route to destination');
       const cache = new Map<string, number[] | null>();
       for (const a of armies) {
         if (a.domain === 'air') {
-          lastErr = 'Use patrol, attack or relocate for aircraft';
+          lastErr = fail('wrong_domain', 'Aircraft use patrol, attack or rebase orders');
           continue;
         }
-        if (isAirborneLand(a)) continue;
-        if (a.domain === 'land' && s.map.cells[cmd.cell].land && !s.provinces[cmd.cell]) continue;
-        const key = `${a.cell}:${a.domain}:${a.embarked}:${Math.round(a.x)}:${Math.round(a.y)}`;
+        if (a.carriedBy !== undefined) {
+          lastErr = fail('embarked', 'This army is aboard transports — disembark it first');
+          continue;
+        }
+        if (isAirborne(a) || a.order.kind === 'airdrop') continue;
+        if (a.domain === 'sea' && target.land) {
+          lastErr = fail('wrong_domain', 'Ships cannot sail onto land');
+          continue;
+        }
+        if (a.domain === 'land' && target.land) {
+          const acc = accessProblem(s, n, cmd.cell);
+          if (acc) {
+            lastErr = acc;
+            continue;
+          }
+        }
+        if (cmd.append && (a.path.length || a.waypoints.length)) {
+          if (a.waypoints.length >= 10) {
+            lastErr = fail('too_many_waypoints', 'At most 10 waypoints');
+            continue;
+          }
+          const from = a.waypoints.length ? a.waypoints[a.waypoints.length - 1] : a.path[a.path.length - 1];
+          if (!findPath(s, a, cmd.cell, 12000, from)) continue;
+          a.waypoints.push(cmd.cell);
+          moved++;
+          continue;
+        }
+        const key = `${a.cell}:${a.domain}:${a.embarked}:${Math.round(a.x)}:${Math.round(a.y)}:${a.units.map((u) => u.type).join()}`;
         if (!cache.has(key)) cache.set(key, findPath(s, a, cmd.cell));
         const path = cache.get(key);
         if (!path) continue;
         a.path = [...path];
+        a.waypoints = [];
         a.order = path.length ? { kind: 'move' } : { kind: 'idle' };
         moved++;
       }
-      return moved ? OK : fail(lastErr);
+      return moved ? OK : lastErr;
     }
     case 'attackArmy': {
       const armies = ownArmies(s, n, cmd.armies);
-      const t = findArmy(s, cmd.target);
+      const t = Number.isInteger(cmd.target) ? findArmy(s, cmd.target) : undefined;
       // Same error whether the target is missing or hidden, so ids can't be probed.
-      if (!armies || !t || !canSeeArmy(s, n, t)) return fail('Target not visible');
-      if (!isAtWar(s, n, t.owner)) return fail('You are not at war with them');
+      if (!armies || !t || !canSeeArmy(s, n, t)) return fail('not_visible', 'Target not visible');
+      if (!isAtWar(s, n, t.owner)) return fail('not_at_war', 'You are not at war with them', { nation: t.owner });
       let ok = 0;
-      const pcache = new Map<string, number[] | null>();
+      let err: CommandResult = fail('no_route', 'Cannot reach target');
       for (const a of armies) {
         if (a.domain === 'air') {
           const r = strike(s, a, t.id, undefined);
           if (r.ok) ok++;
+          else err = r;
           continue;
         }
-        if (t.domain === 'air') continue;
+        if (a.carriedBy !== undefined) {
+          err = fail('embarked', 'Disembark first');
+          continue;
+        }
+        if (t.domain === 'air' || isAirborne(t)) continue;
+        if (a.domain === 'land' && t.domain === 'sea' && armyRange(a) <= 0) continue;
         const range = armyRange(a);
         if (range > 0 && dist(a.x, a.y, t.x, t.y) <= range) {
           a.path = [];
@@ -109,25 +210,54 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
           ok++;
           continue;
         }
-        const key = `${a.cell}:${a.domain}:${a.embarked}`;
-        if (!pcache.has(key)) pcache.set(key, findPath(s, a, t.cell));
-        const path = pcache.get(key);
+        const path = findPath(s, a, t.cell);
         if (!path) continue;
         a.path = [...path];
+        a.waypoints = [];
         a.order = { kind: 'attackArmy', target: t.id };
         ok++;
       }
-      return ok ? OK : fail('Cannot reach target');
+      return ok ? OK : err;
+    }
+    case 'bombard': {
+      const armies = ownArmies(s, n, cmd.armies);
+      if (!armies) return fail('invalid_order', 'Invalid order');
+      const ranged = armies.filter((a) => armyRange(a) > 0 && a.domain !== 'air' && a.carriedBy === undefined);
+      if (!ranged.length) return fail('no_ranged', 'Select artillery or warships with guns');
+      if (cmd.target !== undefined) {
+        const t = Number.isInteger(cmd.target) ? findArmy(s, cmd.target) : undefined;
+        if (!t || !canSeeArmy(s, n, t)) return fail('not_visible', 'Target not visible');
+        if (!isAtWar(s, n, t.owner)) return fail('not_at_war', 'You are not at war with them', { nation: t.owner });
+        for (const a of ranged) {
+          a.order = { kind: 'attackArmy', target: t.id };
+          if (dist(a.x, a.y, t.x, t.y) <= armyRange(a)) a.path = [];
+          else if (a.stance === 'pursue') {
+            const p = findPath(s, a, t.cell);
+            if (p) a.path = p;
+          }
+        }
+        return OK;
+      }
+      if (!validCell(s, cmd.cell)) return fail('invalid_target', 'Invalid target');
+      const p = s.provinces[cmd.cell];
+      if (!p || !isAtWar(s, n, p.owner)) return fail('not_at_war', 'You can only bombard hostile provinces', p ? { nation: p.owner } : undefined);
+      for (const a of ranged) {
+        a.order = { kind: 'bombardCell', cell: cmd.cell };
+        a.path = [];
+      }
+      return OK;
     }
     case 'stop': {
       const armies = ownArmies(s, n, cmd.armies);
-      if (!armies) return fail('Invalid army');
+      if (!armies) return fail('invalid_army', 'Invalid army');
       for (const a of armies) {
         if (a.domain === 'air') {
-          a.order = { kind: 'returnBase' };
+          if (isAirborne(a)) a.air = 'returning';
+          a.order = { kind: 'idle' };
           continue;
         }
-        if (isAirborneLand(a)) continue;
+        if (isAirborne(a) || a.carriedBy !== undefined) continue;
+        a.waypoints = [];
         // Finish the step to the nearest cell centre so the army isn't left on the road.
         const here = s.map.cells[a.cell];
         if (a.path.length && (Math.abs(a.x - here.x) > 0.5 || Math.abs(a.y - here.y) > 0.5)) {
@@ -142,25 +272,31 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       }
       return OK;
     }
+    case 'setStance': {
+      const armies = ownArmies(s, n, cmd.armies);
+      if (!armies || !(['hold', 'pursue'] as Stance[]).includes(cmd.stance)) return fail('invalid', 'Invalid stance');
+      for (const a of armies) a.stance = cmd.stance;
+      return OK;
+    }
     case 'split': {
-      const a = findArmy(s, cmd.army);
-      if (!a || a.owner !== n) return fail('Invalid army');
-      if (!Array.isArray(cmd.units) || !cmd.units.length) return fail('Select units to split off');
+      const a = ownArmy(s, n, cmd.army);
+      if (!a) return fail('invalid_army', 'Invalid army');
+      if (!Array.isArray(cmd.units) || !cmd.units.length) return fail('invalid', 'Select units to split off');
       const idx = [...new Set(cmd.units)].filter((i) => Number.isInteger(i) && i >= 0 && i < a.units.length);
-      if (!idx.length || idx.length >= a.units.length) return fail('Select some but not all units');
-      if (a.domain === 'air' && a.order.kind !== 'idle') return fail('Aircraft must be at base');
-      if (isAirborneLand(a)) return fail('Army is in the air');
+      if (!idx.length || idx.length >= a.units.length) return fail('invalid', 'Select some but not all units');
+      const chk = splitAllowed(a);
+      if (chk) return chk;
       const taken: Unit[] = idx.map((i) => a.units[i]);
       a.units = a.units.filter((_, i) => !idx.includes(i));
       splitOff(s, a, taken);
       return OK;
     }
     case 'splitEven': {
-      const a = findArmy(s, cmd.army);
-      if (!a || a.owner !== n) return fail('Invalid army');
-      if (a.units.length < 2) return fail('Need at least two units');
-      if (a.domain === 'air' && a.order.kind !== 'idle') return fail('Aircraft must be at base');
-      if (isAirborneLand(a)) return fail('Army is in the air');
+      const a = ownArmy(s, n, cmd.army);
+      if (!a) return fail('invalid_army', 'Invalid army');
+      if (a.units.length < 2) return fail('invalid', 'Need at least two units');
+      const chk = splitAllowed(a);
+      if (chk) return chk;
       const keep: Unit[] = [];
       const give: Unit[] = [];
       const sorted = [...a.units].sort((x, y) => x.type.localeCompare(y.type) || y.hp - x.hp);
@@ -171,18 +307,16 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
     }
     case 'merge': {
       const armies = ownArmies(s, n, cmd.armies);
-      if (!armies || armies.length < 2) return fail('Select at least two armies');
+      if (!armies || armies.length < 2) return fail('invalid', 'Select at least two armies');
       const host = armies[0];
       for (const o of armies.slice(1)) {
-        if (o.domain !== host.domain) return fail('Cannot merge different unit domains');
-        if (o.embarked !== host.embarked) return fail('Cannot merge embarked and landed armies');
+        if (o.domain !== host.domain) return fail('mixed_domain', 'Cannot merge land, sea and air formations');
+        if (o.embarked !== host.embarked || o.carriedBy !== host.carriedBy) return fail('embarked', 'Cannot merge embarked and landed armies');
         if (host.domain === 'air') {
-          if (o.base !== host.base || o.order.kind !== 'idle' || host.order.kind !== 'idle') return fail('Aircraft must be idle at the same airfield');
-        } else if (dist(o.x, o.y, host.x, host.y) > 6) return fail('Armies must be at the same location');
-        if (isAirborneLand(o) || isAirborneLand(host)) return fail('Army is in the air');
-        const nukeH = host.units.some((u) => u.type === 'nuclearMissile');
-        const nukeO = o.units.some((u) => u.type === 'nuclearMissile');
-        if (nukeH || nukeO) return fail('Nuclear missiles cannot be grouped');
+          if (o.base !== host.base || o.carrier !== host.carrier || o.air !== 'grounded' || host.air !== 'grounded') return fail('air_base', 'Aircraft must be grounded at the same base');
+        } else if (dist(o.x, o.y, host.x, host.y) > 6) return fail('distance', 'Armies must be at the same location');
+        if (isAirborne(o) || isAirborne(host)) return fail('airborne', 'Army is in the air');
+        if (o.delay > 0 || host.delay > 0) return fail('busy', 'Army is busy');
       }
       for (const o of armies.slice(1)) {
         host.units.push(...o.units);
@@ -192,258 +326,409 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       return OK;
     }
     case 'disband': {
-      const a = findArmy(s, cmd.army);
-      if (!a || a.owner !== n) return fail('Invalid army');
-      // Refund a little manpower when disbanding in own territory.
+      const a = ownArmy(s, n, cmd.army);
+      if (!a) return fail('invalid_army', 'Invalid army');
+      if (s.armies.some((x) => x.carriedBy === a.id)) return fail('cargo', 'Unload the embarked troops first');
       const p = s.provinces[a.cell];
-      if (p && p.owner === n) for (const u of a.units) nat.res.manpower += (UNITS[u.type].cost.manpower ?? 0) * 0.5 * (u.hp / unitMaxHp(u.type, u.level));
+      if (p && p.owner === n && a.domain === 'land') for (const u of a.units) nat.res.manpower += (UNITS[u.type].cost.manpower ?? 0) * 0.5;
       s.armies = s.armies.filter((x) => x !== a);
       return OK;
     }
     case 'upgrade': {
-      const a = findArmy(s, cmd.army);
-      if (!a || a.owner !== n) return fail('Invalid army');
-      if (a.inCombat) return fail('Army is in combat');
-      const loc = a.domain === 'air' ? (a.order.kind === 'idle' ? a.base : -1) : a.domain === 'sea' ? -1 : a.cell;
-      let p = loc >= 0 ? s.provinces[loc] : null;
-      if (a.domain === 'sea') {
-        for (const nb of s.map.cells[a.cell].neighbors) {
-          const q = s.provinces[nb];
-          if (q && q.owner === n && s.map.cells[nb].isCity) p = q;
-        }
-      }
-      if (!p || p.owner !== n || !s.map.cells[p.id].isCity) return fail('Units upgrade in your own cities (ships next to a coastal city)');
-      const total: Record<string, number> = {};
-      const ups: Unit[] = [];
-      for (const u of a.units) {
+      const a = ownArmy(s, n, cmd.army);
+      if (!a) return fail('invalid_army', 'Invalid army');
+      if (a.inCombat) return fail('in_combat', 'Upgrades are not possible in combat');
+      if (a.delay > 0 || a.busy) return fail('busy', 'Army is busy');
+      if (a.path.length || isAirborne(a)) return fail('moving', 'Army must be stationary');
+      const loc = upgradeLocation(s, a);
+      if (loc === null) return fail('location', 'Upgrade at a friendly facility: land units in a city, aircraft at their airfield, ships next to a friendly shipyard');
+      const total: Partial<Resources> = {};
+      const ups: { index: number; level: number }[] = [];
+      a.units.forEach((u, i) => {
         const max = nat.tech[u.type] ?? 0;
-        if (u.level >= max) continue;
-        ups.push(u);
-        const c = upgradeCost(u.type);
-        for (const [k, v] of Object.entries(c)) total[k] = (total[k] ?? 0) + (v as number) * (max - u.level);
-      }
-      if (!ups.length) return fail('No units can be upgraded here');
+        if (u.level >= max) return;
+        ups.push({ index: i, level: max });
+        for (let l = u.level + 1; l <= max; l++) Object.assign(total, addRes(total, upgradeCost(u.type, l)));
+      });
+      if (!ups.length) return fail('nothing', 'No units can be upgraded');
       const miss = missingRes(nat.res, total);
-      if (miss.length) return fail(costText(miss));
+      if (miss.length) return fail('insufficient', costText(miss));
       pay(nat.res, total);
-      for (const u of ups) {
-        const ratio = u.hp / unitMaxHp(u.type, u.level);
-        u.level = nat.tech[u.type]!;
-        u.hp = unitMaxHp(u.type, u.level) * ratio;
-      }
-      a.delay = Math.max(a.delay, GAME_HOUR);
+      a.upgradeTo = ups;
+      a.delay = UPGRADE_TIME;
+      a.busy = 'upgrade';
       return OK;
     }
     case 'rename': {
-      const a = findArmy(s, cmd.army);
-      if (!a || a.owner !== n) return fail('Invalid army');
-      a.name = String(cmd.name ?? '').replace(/[<>]/g, '').slice(0, 24) || undefined;
+      const a = ownArmy(s, n, cmd.army);
+      if (!a) return fail('invalid_army', 'Invalid army');
+      a.name = String(cmd.name ?? '').replace(/[<>\u0000-\u001f]/g, '').slice(0, 24) || undefined;
       return OK;
     }
+    // ------------------------------------------------------------------ air
     case 'patrol': {
-      const a = findArmy(s, cmd.army);
-      if (!a || a.owner !== n || a.domain !== 'air') return fail('Select aircraft');
-      if (!Number.isFinite(cmd.x) || !Number.isFinite(cmd.y)) return fail('Invalid location');
-      if (a.units.some((u) => u.type === 'nuclearMissile')) return fail('Missiles cannot patrol');
-      const b = s.map.cells[a.base];
-      if (dist(b.x, b.y, cmd.x, cmd.y) > airRange(s, a)) return fail('Out of range');
-      a.order = { kind: 'patrol', x: cmd.x, y: cmd.y };
+      const a = ownArmy(s, n, cmd.army);
+      if (!a || a.domain !== 'air') return fail('wrong_domain', 'Select aircraft');
+      if (!Number.isFinite(cmd.x) || !Number.isFinite(cmd.y)) return fail('invalid_target', 'Invalid location');
+      const chk = launchCheck(s, a);
+      if (chk) return chk;
+      const home = basePos(s, a)!;
+      if (dist(home.x, home.y, cmd.x, cmd.y) > airRange(s, a)) return fail('out_of_range', 'Out of range');
+      const r = Number.isFinite(cmd.r) ? Math.max(15, Math.min(80, cmd.r!)) : PATROL_RADIUS;
+      launch(a, { kind: 'patrol', x: cmd.x, y: cmd.y, r });
+      return OK;
+    }
+    case 'intercept': {
+      const a = ownArmy(s, n, cmd.army);
+      if (!a || a.domain !== 'air') return fail('wrong_domain', 'Select aircraft');
+      if (!a.units.some((u) => UNITS[u.type].attack.air > 0)) return fail('no_air_attack', 'Only fighters can intercept');
+      if (!baseValid(s, a)) return fail('base', 'No valid base');
+      if (isAirborne(a)) a.air = 'returning';
+      a.order = { kind: 'intercept' };
       return OK;
     }
     case 'airStrike': {
-      const a = findArmy(s, cmd.army);
-      if (!a || a.owner !== n || a.domain !== 'air') return fail('Select aircraft');
+      const a = ownArmy(s, n, cmd.army);
+      if (!a || a.domain !== 'air') return fail('wrong_domain', 'Select aircraft');
       return strike(s, a, cmd.targetArmy, cmd.targetCell);
     }
-    case 'relocate': {
-      const a = findArmy(s, cmd.army);
-      if (!a || a.owner !== n || a.domain !== 'air') return fail('Select aircraft');
-      if (!validCell(s, cmd.cell)) return fail('Invalid airfield');
-      const p = s.provinces[cmd.cell];
-      if (!p || !(p.owner === n || isAllied(s, n, p.owner)) || !isAirBase(s, cmd.cell)) return fail('Aircraft can only be based in friendly cities or airfields');
-      const b = s.map.cells[a.base];
-      const c = s.map.cells[cmd.cell];
-      const range = a.units.some((u) => u.type === 'nuclearMissile') ? 700 : airRange(s, a) * 2;
-      if (dist(a.x, a.y, c.x, c.y) > range && dist(b.x, b.y, c.x, c.y) > range) return fail('Out of range');
-      a.order = { kind: 'relocate', cell: cmd.cell };
+    case 'rebase': {
+      const a = ownArmy(s, n, cmd.army);
+      if (!a || a.domain !== 'air') return fail('wrong_domain', 'Select aircraft');
+      if (a.air === 'takingOff' || a.air === 'refueling') return fail('busy', 'Aircraft are refuelling');
+      let tx: number;
+      let ty: number;
+      if (cmd.carrier !== undefined) {
+        const f = ownArmy(s, n, cmd.carrier);
+        if (!f || f.domain !== 'sea' || carrierCapacity(f) <= 0) return fail('invalid_target', 'Select one of your fleets with a carrier');
+        if (!carrierCompatible(a)) return fail('incompatible', 'Only carrier-capable aircraft (fighters, attack aircraft, naval bombers, reconnaissance) can use carriers');
+        if (carrierLoad(s, f.id, a) + a.units.length > carrierCapacity(f)) return fail('capacity', `Carrier capacity ${carrierCapacity(f)} exceeded`);
+        tx = f.x;
+        ty = f.y;
+        if (dist(a.x, a.y, tx, ty) > ferryRange(a)) return fail('out_of_range', 'Beyond ferry range');
+        launch(a, { kind: 'rebase', cell: f.cell, carrier: f.id });
+        return OK;
+      }
+      if (!validCell(s, cmd.cell)) return fail('invalid_target', 'Invalid airfield');
+      if (!isAirBase(s, n, cmd.cell!)) return fail('invalid_target', 'Aircraft can only rebase to friendly, working airfields');
+      if (aircraftAt(s, cmd.cell!, a) + a.units.length > airfieldCapacity(s, cmd.cell!)) return fail('capacity', `Airfield capacity ${airfieldCapacity(s, cmd.cell!)} exceeded`);
+      const c = s.map.cells[cmd.cell!];
+      if (dist(a.x, a.y, c.x, c.y) > ferryRange(a)) return fail('out_of_range', 'Beyond ferry range');
+      launch(a, { kind: 'rebase', cell: cmd.cell! });
       return OK;
     }
     case 'returnBase': {
-      const a = findArmy(s, cmd.army);
-      if (!a || a.owner !== n || a.domain !== 'air') return fail('Select aircraft');
-      a.order = { kind: 'returnBase' };
+      const a = ownArmy(s, n, cmd.army);
+      if (!a || a.domain !== 'air') return fail('wrong_domain', 'Select aircraft');
+      if (isAirborne(a)) a.air = 'returning';
+      a.order = { kind: 'idle' };
       return OK;
     }
     case 'airdrop': {
-      const a = findArmy(s, cmd.army);
-      if (!a || a.owner !== n || a.domain !== 'land') return fail('Select paratroopers');
-      if (!a.units.every((u) => u.type === 'paratrooper')) return fail('Only pure paratrooper armies can air-drop');
-      if (!validCell(s, cmd.cell) || !s.provinces[cmd.cell]) return fail('Invalid drop zone');
-      const p = s.provinces[a.cell];
-      if (!p || p.owner !== n || !isAirBase(s, a.cell) || a.path.length || a.embarked || a.inCombat || a.delay > 0) return fail('Paratroopers must be idle in one of your cities or airfields');
+      const a = ownArmy(s, n, cmd.army);
+      if (!a || a.domain !== 'land') return fail('wrong_domain', 'Select paratroopers');
+      if (!a.units.every((u) => UNITS[u.type].airborne)) return fail('not_airborne', 'Only pure paratrooper armies can air-drop');
+      if (!validCell(s, cmd.cell) || !s.provinces[cmd.cell]) return fail('invalid_target', 'Invalid drop zone');
+      if (!isAirBase(s, n, a.cell) || a.path.length || a.embarked || a.inCombat || a.delay > 0 || a.carriedBy !== undefined)
+        return fail('not_ready', 'Paratroopers must be idle at one of your working airfields');
+      const transports = s.armies.filter((t) => t.owner === n && t.domain === 'air' && t.air === 'grounded' && t.carrier === undefined && t.base === a.cell && t.units.every((u) => UNITS[u.type].transportCapacity));
+      const cap = transports.reduce((t, x) => t + transportCapacity2(x), 0);
+      if (cap < a.units.length) return fail('transport', `Need transport aircraft at this airfield for ${a.units.length} paratroopers (capacity ${cap})`);
       const c = s.map.cells[cmd.cell];
-      if (dist(a.x, a.y, c.x, c.y) > UNITS.paratrooper.airRange) return fail('Out of range');
-      if (!canEnterLandProv(s, n, cmd.cell)) return fail('Cannot enter that province');
-      a.order = { kind: 'airdrop', cell: cmd.cell };
+      const range = Math.min(...transports.map((t) => airRange(s, t)));
+      if (dist(a.x, a.y, c.x, c.y) > range) return fail('out_of_range', 'Out of range of the transport aircraft');
+      if (!canEnterLand(s, n, cmd.cell)) return accessProblem(s, n, cmd.cell) ?? fail('no_access', 'Cannot enter that province');
+      let need = a.units.length;
+      const used: number[] = [];
+      for (const t of transports) {
+        if (need <= 0) break;
+        need -= transportCapacity2(t);
+        used.push(t.id);
+        launch(t, { kind: 'airdrop', cell: cmd.cell, transports: [] });
+      }
+      a.order = { kind: 'airdrop', cell: cmd.cell, transports: used };
+      a.delay = 20;
       return OK;
     }
-    case 'nuke': {
-      const a = findArmy(s, cmd.army);
-      if (!a || a.owner !== n || !a.units.some((u) => u.type === 'nuclearMissile')) return fail('Select a nuclear missile');
-      if (!validCell(s, cmd.cell) || !s.provinces[cmd.cell]) return fail('Invalid target');
-      const p = s.provinces[cmd.cell]!;
-      if (!isAtWar(s, n, p.owner)) return fail('You can only strike nations you are at war with');
-      const b = s.map.cells[a.base];
-      const c = s.map.cells[cmd.cell];
-      if (dist(b.x, b.y, c.x, c.y) > UNITS.nuclearMissile.airRange) return fail('Out of range');
-      if (a.units.length > 1) {
-        // launch a single missile
-        const m = a.units.find((u) => u.type === 'nuclearMissile')!;
-        a.units = a.units.filter((u) => u !== m);
-        const na = makeArmy(s, n, a.base, [m]);
-        na.x = a.x;
-        na.y = a.y;
-        na.order = { kind: 'nuke', cell: cmd.cell };
-      } else a.order = { kind: 'nuke', cell: cmd.cell };
+    // -------------------------------------------------------- transports
+    case 'embark': {
+      const a = ownArmy(s, n, cmd.army);
+      const f = ownArmy(s, n, cmd.fleet);
+      if (!a || a.domain !== 'land' || !f || f.domain !== 'sea') return fail('invalid', 'Select a land army and one of your fleets');
+      if (a.embarked || a.carriedBy !== undefined || a.inCombat || a.delay > 0 || a.path.length) return fail('not_ready', 'Army must be idle on land');
+      if (f.path.length) return fail('fleet_moving', 'The fleet must be stationary');
+      const here = s.map.cells[a.cell];
+      if (!here.coastal || !here.neighbors.includes(f.cell)) return fail('not_adjacent', 'The fleet must be in waters next to the army');
+      const free = transportCapacity(f) - cargoUnits(s, f.id);
+      if (free < a.units.length) return fail('capacity', `Not enough transport capacity (${Math.max(0, free)} free)`);
+      a.carriedBy = f.id;
+      a.embarked = true;
+      a.path = [];
+      a.waypoints = [];
+      a.order = { kind: 'idle' };
+      a.delay = bActive(s.provinces[a.cell], 'navalBase') ? Math.round(EMBARK_DELAY / 2) : EMBARK_DELAY;
+      a.busy = 'embark';
+      a.x = f.x;
+      a.y = f.y;
+      a.cell = f.cell;
       return OK;
     }
+    case 'disembark': {
+      const a = ownArmy(s, n, cmd.army);
+      if (!a || a.carriedBy === undefined) return fail('not_embarked', 'Army is not aboard transports');
+      if (!validCell(s, cmd.cell) || !s.map.cells[cmd.cell].land) return fail('invalid_target', 'Choose a coastal province');
+      const f = findArmy(s, a.carriedBy);
+      if (!f) return fail('invalid', 'Fleet lost');
+      if (f.path.length) return fail('fleet_moving', 'The fleet must be stationary to unload');
+      if (!s.map.cells[f.cell].neighbors.includes(cmd.cell)) return fail('not_adjacent', 'The fleet must be next to that coast');
+      if (!canEnterLand(s, n, cmd.cell)) return accessProblem(s, n, cmd.cell) ?? fail('no_access', 'Cannot land there');
+      const amph = a.units.every((u) => UNITS[u.type].amphibious);
+      a.delay = amph ? Math.round(UNLOAD_DELAY / 2) : UNLOAD_DELAY;
+      a.busy = 'unload';
+      a.path = [cmd.cell];
+      a.order = { kind: 'move' };
+      return OK;
+    }
+    // ---------------------------------------------------- construction
     case 'build': {
-      if (!validCell(s, cmd.cell) || !BUILDING_TYPES.includes(cmd.building)) return fail('Invalid building');
+      if (!validCell(s, cmd.cell) || !BUILDING_TYPES.includes(cmd.building)) return fail('invalid', 'Invalid building');
       const chk = canBuild(s, n, cmd.cell, cmd.building);
-      if (!chk.ok) return fail(chk.reason!);
+      if (!chk.ok) return fail(chk.code!, chk.reason!);
       const cost = buildingCostFor(s, n, cmd.building, chk.level);
       const miss = missingRes(nat.res, cost);
-      if (miss.length) return fail(costText(miss));
+      if (miss.length) return fail('insufficient', costText(miss));
       pay(nat.res, cost);
-      const t = Math.round(buildingTime(cmd.building, chk.level) * GAME_HOUR);
-      s.provinces[cmd.cell]!.construction = { building: cmd.building, level: chk.level, remaining: t, total: t };
+      const t = buildTicks(s, n, cmd.building, chk.level);
+      s.provinces[cmd.cell]!.construction = { id: newId(s), building: cmd.building, level: chk.level, kind: 'build', remaining: t, total: t, paid: cost };
       return OK;
     }
-    case 'cancelBuild': {
-      if (!validCell(s, cmd.cell)) return fail('Invalid province');
+    case 'repair': {
+      if (!validCell(s, cmd.cell) || !BUILDING_TYPES.includes(cmd.building)) return fail('invalid', 'Invalid building');
       const p = s.provinces[cmd.cell];
-      if (!p || p.owner !== n || !p.construction) return fail('Nothing to cancel');
-      refund(nat.res, buildingCostFor(s, n, p.construction.building, p.construction.level), 0.8);
-      p.construction = null;
+      if (!p || p.owner !== n) return fail('not_owner', 'Not your province');
+      if (p.construction) return fail('slot_busy', 'Construction slot busy (one per province)');
+      const q = repairQuote(s, n, p, cmd.building);
+      if (!q) return fail('nothing', 'Nothing to repair');
+      const miss = missingRes(nat.res, q.cost);
+      if (miss.length) return fail('insufficient', costText(miss));
+      pay(nat.res, q.cost);
+      p.construction = { id: newId(s), building: cmd.building, level: p.buildings[cmd.building]!, kind: 'repair', remaining: q.ticks, total: q.ticks, paid: q.cost };
       return OK;
     }
     case 'demolish': {
-      if (!validCell(s, cmd.cell) || !BUILDING_TYPES.includes(cmd.building)) return fail('Invalid building');
+      if (!validCell(s, cmd.cell) || !BUILDING_TYPES.includes(cmd.building)) return fail('invalid', 'Invalid building');
       const p = s.provinces[cmd.cell];
-      if (!p || p.owner !== n || !p.buildings[cmd.building]) return fail('Nothing to demolish');
-      if (p.construction?.building === cmd.building) return fail('That building is being upgraded');
-      p.buildings[cmd.building]! -= 1;
-      if (!p.buildings[cmd.building]) delete p.buildings[cmd.building];
-      if (cmd.building === 'airfield' && !isAirBase(s, cmd.cell)) for (const a of s.armies) if (a.domain === 'air' && a.base === cmd.cell && a.owner === n) rebaseAir(s, a);
+      if (!p || p.owner !== n || !p.buildings[cmd.building]) return fail('nothing', 'Nothing to demolish');
+      if (p.construction?.building === cmd.building) return fail('busy', 'That building is being worked on');
+      const lvl = p.buildings[cmd.building]! - 1;
+      if (lvl <= 0) {
+        delete p.buildings[cmd.building];
+        delete p.bhp[cmd.building];
+      } else {
+        p.buildings[cmd.building] = lvl;
+        delete p.bhp[cmd.building];
+      }
+      p.queue = p.queue.filter((q) => q.facility !== cmd.building || (p.buildings[cmd.building] ?? 0) >= UNITS[q.unit].facilityLevel);
       return OK;
     }
-    case 'recruit': {
-      if (!validCell(s, cmd.cell) || !UNIT_TYPES.includes(cmd.unit)) return fail('Invalid unit');
+    // ------------------------------------------------------- production
+    case 'produce': {
+      if (!validCell(s, cmd.cell) || !UNIT_TYPES.includes(cmd.unit)) return fail('invalid', 'Invalid unit');
       const count = Math.max(1, Math.min(10, Math.floor(Number(cmd.count) || 1)));
       const chk = canRecruit(s, n, cmd.cell, cmd.unit);
-      if (!chk.ok) return fail(chk.reason!);
+      if (!chk.ok) return fail(chk.code!, chk.reason!);
       const p = s.provinces[cmd.cell]!;
-      const room = 10 - p.queue.length;
-      const k = Math.min(count, room);
-      const cost = unitCost(s, n, cmd.unit);
+      const def = UNITS[cmd.unit];
+      const level = nat.tech[cmd.unit]!;
+      const cost = unitCost(s, n, cmd.unit, level);
       let made = 0;
-      for (let i = 0; i < k; i++) {
-        if (!canAfford(nat.res, cost)) break;
+      for (let i = 0; i < count; i++) {
+        if (p.queue.filter((q) => q.facility === def.facility).length >= 10) break;
+        if (def.domain === 'air' && !canRecruit(s, n, cmd.cell, cmd.unit).ok) break;
+        if (missingRes(nat.res, cost).length) break;
         pay(nat.res, cost);
         const t = unitBuildTime(s, cmd.cell, cmd.unit);
-        p.queue.push({ unit: cmd.unit, level: nat.tech[cmd.unit]!, remaining: t, total: t });
+        p.queue.push({ id: newId(s), unit: cmd.unit, level, facility: def.facility, remaining: t, total: t, paid: cost });
         made++;
       }
-      if (!made) return fail(costText(missingRes(nat.res, cost)));
-      return OK;
-    }
-    case 'cancelRecruit': {
-      if (!validCell(s, cmd.cell)) return fail('Invalid province');
-      const p = s.provinces[cmd.cell];
-      if (!p || p.owner !== n) return fail('Not your province');
-      if (!Number.isInteger(cmd.index)) return fail('Nothing to cancel');
-      const item = p.queue[cmd.index];
-      if (!item) return fail('Nothing to cancel');
-      p.queue.splice(cmd.index, 1);
-      refund(nat.res, unitCost(s, n, item.unit), 0.9);
+      if (!made) return fail('insufficient', costText(missingRes(nat.res, cost)));
       return OK;
     }
     case 'research': {
-      if (!UNIT_TYPES.includes(cmd.unit)) return fail('Invalid research');
-      const chk = researchAvailable(s, n, cmd.unit);
-      if (!chk.ok) return fail(chk.reason!);
-      if (nat.research.length >= researchSlots(s)) return fail('All research slots are busy');
-      const rc = researchCost(cmd.unit, chk.level);
-      const miss = missingRes(nat.res, rc.cost);
-      if (miss.length) return fail(costText(miss));
-      pay(nat.res, rc.cost);
-      const t = Math.round(rc.time * GAME_HOUR * (doctrineOf(nat)?.research ?? 1));
-      nat.research.push({ unit: cmd.unit, level: chk.level, remaining: t, total: t });
+      if (typeof cmd.node !== 'string') return fail('invalid', 'Invalid research');
+      const chk = researchAvailable(s, n, cmd.node);
+      if (!chk.ok) return fail(chk.code!, chk.reason!);
+      if (nat.research.length >= researchSlots(s)) return fail('slots', 'All research slots are busy');
+      const node = chk.node!;
+      const miss = missingRes(nat.res, node.cost);
+      if (miss.length) return fail('insufficient', costText(miss));
+      pay(nat.res, node.cost);
+      const t = researchDuration(s, n, node);
+      nat.research.push({ id: newId(s), node: node.id, remaining: t, total: t, paid: node.cost });
       return OK;
     }
-    case 'cancelResearch': {
-      if (!Number.isInteger(cmd.index)) return fail('Nothing to cancel');
-      const j = nat.research[cmd.index];
-      if (!j) return fail('Nothing to cancel');
-      nat.research.splice(cmd.index, 1);
-      refund(nat.res, researchCost(j.unit, j.level).cost, 0.8);
-      return OK;
+    case 'cancelJob': {
+      if (!Number.isInteger(cmd.job)) return fail('no_job', 'Nothing to cancel');
+      const ri = nat.research.findIndex((j) => j.id === cmd.job);
+      if (ri >= 0) {
+        const j = nat.research[ri];
+        nat.research.splice(ri, 1);
+        refund(nat.res, refundFor(j.paid, j.remaining, j.total));
+        return OK;
+      }
+      for (const p of s.provinces) {
+        if (!p || p.owner !== n) continue;
+        if (p.construction?.id === cmd.job) {
+          const k = p.construction;
+          refund(nat.res, refundFor(k.paid, k.remaining, k.total));
+          p.construction = null;
+          return OK;
+        }
+        const qi = p.queue.findIndex((q) => q.id === cmd.job);
+        if (qi >= 0) {
+          const item = p.queue[qi];
+          p.queue.splice(qi, 1);
+          refund(nat.res, refundFor(item.paid, item.remaining, item.total));
+          return OK;
+        }
+      }
+      return fail('no_job', 'Nothing to cancel');
     }
+    // -------------------------------------------------------- diplomacy
     case 'declareWar':
-      if (!Number.isInteger(cmd.target) || !s.nations[cmd.target]) return fail('Invalid nation');
+      if (!validNation(s, cmd.target)) return fail('invalid_target', 'Invalid nation');
       return declareWar(s, n, cmd.target);
+    case 'offerPeace':
+      if (!validNation(s, cmd.target)) return fail('invalid_target', 'Invalid nation');
+      return propose(s, n, cmd.target, 'peace');
+    case 'grantAccess':
+      if (!validNation(s, cmd.target)) return fail('invalid_target', 'Invalid nation');
+      return grantAccess(s, n, cmd.target, cmd.kind, cmd.grant !== false);
     case 'propose':
-      if (!Number.isInteger(cmd.to) || !s.nations[cmd.to]) return fail('Invalid nation');
+      if (!validNation(s, cmd.to)) return fail('invalid_target', 'Invalid nation');
+      if (!(['peace', 'rightOfWay', 'sharedVision', 'nap', 'coalition', 'trade'] as ProposalKind[]).includes(cmd.kind)) return fail('unknown', 'Unknown proposal');
       return propose(s, n, cmd.to, cmd.kind, cmd.trade);
+    case 'trade':
+      if (!validNation(s, cmd.to)) return fail('invalid_target', 'Invalid nation');
+      return propose(s, n, cmd.to, 'trade', { give: cmd.give, get: cmd.get });
     case 'respond':
-      return respond(s, n, cmd.proposal, !!cmd.accept);
-    case 'revoke': {
-      if (!Number.isInteger(cmd.target) || !s.nations[cmd.target] || cmd.target === n) return fail('Invalid nation');
-      if (cmd.kind === 'rightOfWay') s.rightOfWay[n][cmd.target] = false;
-      else if (cmd.kind === 'sharedVision') s.sharedVision[n][cmd.target] = false;
-      else return fail('Invalid treaty');
-      return OK;
-    }
+      if (!Number.isInteger(cmd.proposal)) return fail('no_proposal', 'No such proposal');
+      return respond(s, n, cmd.proposal, cmd.accept === true);
+    case 'cancelNap':
+      if (!validNation(s, cmd.target)) return fail('invalid_target', 'Invalid nation');
+      return cancelNap(s, n, cmd.target);
     case 'createCoalition':
       return createCoalition(s, n, String(cmd.name ?? ''));
+    case 'invite':
+      if (!validNation(s, cmd.target)) return fail('invalid_target', 'Invalid nation');
+      return invite(s, n, cmd.target);
+    case 'joinCoalition':
+      if (!Number.isInteger(cmd.coalition)) return fail('no_invite', 'No such coalition');
+      return joinCoalition(s, n, cmd.coalition);
     case 'leaveCoalition':
       return leaveCoalition(s, n);
+    case 'kick':
+      if (!validNation(s, cmd.target)) return fail('invalid_target', 'Invalid nation');
+      return kickMember(s, n, cmd.target);
+    case 'transferLeadership':
+      if (!validNation(s, cmd.target)) return fail('invalid_target', 'Invalid nation');
+      return transferLeadership(s, n, cmd.target);
+    case 'dissolveCoalition':
+      return dissolveCoalition(s, n);
+    // ----------------------------------------------------------- market
     case 'marketBuy':
     case 'marketSell': {
-      if (!['food', 'goods', 'metal', 'oil', 'rare', 'manpower'].includes(cmd.res)) return fail('Invalid resource');
+      if (!s.settings.features.market) return fail('disabled', 'The market is disabled in this match');
+      if (!TRADE_RES.includes(cmd.res as TradeRes)) return fail('invalid', 'Invalid resource');
       return marketTrade(s, n, cmd.res, Number(cmd.amount), cmd.type === 'marketBuy');
     }
+    // -------------------------------------------------------- espionage
     case 'hireSpy':
+      if (!s.settings.features.espionage) return fail('disabled', 'Espionage is disabled in this match');
       return hireSpy(s, n);
     case 'spyAssign':
-      if (!validCell(s, cmd.cell)) return fail('Invalid province');
+      if (!s.settings.features.espionage) return fail('disabled', 'Espionage is disabled in this match');
+      if (!validCell(s, cmd.cell)) return fail('invalid_target', 'Invalid province');
       return assignSpy(s, n, cmd.spy, cmd.cell, cmd.mission);
     case 'spyRecall':
+      if (!s.settings.features.espionage) return fail('disabled', 'Espionage is disabled in this match');
       return recallSpy(s, n, cmd.spy);
+    // ------------------------------------------------------------ misc
     case 'setDoctrine': {
-      if (!DOCTRINE_IDS.includes(cmd.doctrine as DoctrineId)) return fail('Unknown doctrine');
-      if (s.tick >= GAME_DAY) return fail('Doctrines can only be changed on day 1');
+      if (!s.settings.features.doctrines) return fail('disabled', 'Doctrines are disabled in this match');
+      if (!DOCTRINE_IDS.includes(cmd.doctrine as DoctrineId)) return fail('invalid', 'Unknown doctrine');
+      if (s.tick >= GAME_DAY) return fail('too_late', 'Doctrines can only be changed on day 1');
       nat.doctrine = cmd.doctrine as DoctrineId;
       return OK;
     }
     case 'chat': {
-      if (typeof cmd.text !== 'string') return fail('Empty message');
+      if (typeof cmd.text !== 'string') return fail('empty', 'Empty message');
       const text = cmd.text.replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 300);
-      if (!text) return fail('Empty message');
-      const to = Number.isInteger(cmd.to) && s.nations[cmd.to] ? cmd.to : -1;
-      s.chat.push({ id: newId(s), tick: s.tick, from: n, to, text });
+      if (!text) return fail('empty', 'Empty message');
+      // Simple flood control: 5 messages per 60 ticks.
+      const recent = s.chat.filter((c) => c.from === n && s.tick - c.tick < 60).length;
+      if (recent >= 5) return fail('rate_limited', 'You are sending messages too quickly');
+      if (cmd.coalition) {
+        if (!nat.coalition) return fail('not_member', 'Not in a coalition');
+        s.chat.push({ id: newId(s), tick: s.tick, from: n, to: -1, coalition: nat.coalition, text });
+      } else {
+        const to = validNation(s, cmd.to) ? cmd.to : -1;
+        s.chat.push({ id: newId(s), tick: s.tick, from: n, to, text });
+      }
       if (s.chat.length > MAX_CHAT) s.chat.splice(0, s.chat.length - MAX_CHAT);
       return OK;
     }
+    case 'report': {
+      if (!validNation(s, cmd.against) || cmd.against === n) return fail('invalid_target', 'Invalid player');
+      const reason = String(cmd.reason ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 300);
+      if (!reason) return fail('empty', 'Please describe the problem');
+      if (s.reports.filter((r) => r.from === n).length >= 20) return fail('rate_limited', 'Report limit reached');
+      s.reports.push({ tick: s.tick, from: n, against: cmd.against, reason });
+      return OK;
+    }
     default:
-      return fail('Unknown command');
+      return fail('unknown', 'Unknown command');
   }
 }
 
-function canEnterLandProv(s: GameState, n: number, cell: number): boolean {
-  const p = s.provinces[cell];
-  if (!p) return false;
-  return p.owner === n || p.owner < 0 || isAllied(s, n, p.owner) || s.rightOfWay[p.owner][n] || isAtWar(s, n, p.owner);
+function transportCapacity2(a: Army): number {
+  return a.units.reduce((t, u) => t + (UNITS[u.type].transportCapacity ?? 0), 0);
+}
+
+function splitAllowed(a: Army): CommandResult | null {
+  if (a.domain === 'air' && a.air !== 'grounded') return fail('airborne', 'Aircraft must be grounded at base');
+  if (isAirborne(a) || a.order.kind === 'airdrop') return fail('airborne', 'Army is in the air');
+  if (a.busy === 'upgrade') return fail('busy', 'Army is upgrading');
+  return null;
+}
+
+/** Province where an army may upgrade, or null. */
+export function upgradeLocation(s: GameState, a: Army): number | null {
+  if (a.domain === 'air') {
+    if (a.air !== 'grounded' || a.carrier !== undefined) return null;
+    return isAirBase(s, a.owner, a.base) && bActive(s.provinces[a.base], 'aircraftFactory') ? a.base : null;
+  }
+  if (a.domain === 'sea') {
+    for (const nb of s.map.cells[a.cell].neighbors) {
+      const q = s.provinces[nb];
+      if (q && q.owner === a.owner && bActive(q, 'shipyard')) return nb;
+    }
+    return null;
+  }
+  if (a.embarked || a.carriedBy !== undefined) return null;
+  const p = s.provinces[a.cell];
+  if (!p || p.owner !== a.owner || !s.map.cells[a.cell].isCity) return null;
+  return a.cell;
+}
+
+/** Validate that an air army can launch a sortie. */
+function launchCheck(s: GameState, a: Army): CommandResult | null {
+  if (a.air === 'refueling') return fail('refueling', 'Aircraft are refuelling');
+  if (a.air === 'emergency') return fail('emergency', 'Aircraft have no base — rebase them first');
+  if (!baseValid(s, a)) return fail('base_disabled', 'Aircraft cannot launch: their base is lost or its airfield is disabled');
+  if (a.air === 'grounded' && a.carrier === undefined && !bActive(s.provinces[a.base], 'airfield'))
+    return fail('base_disabled', 'Aircraft cannot launch from a destroyed airfield');
+  return null;
 }
 
 function splitOff(s: GameState, a: Army, units: Unit[]): Army {
@@ -452,36 +737,45 @@ function splitOff(s: GameState, a: Army, units: Unit[]): Army {
   na.y = a.y;
   na.domain = a.domain;
   na.embarked = a.embarked;
+  na.carriedBy = a.carriedBy;
   na.base = a.base;
+  na.carrier = a.carrier;
+  na.air = a.air;
+  na.airTimer = a.airTimer;
   na.delay = a.delay;
+  na.busy = a.busy;
   na.inCombat = a.inCombat;
   na.nextRound = a.nextRound;
   na.lastCombat = a.lastCombat;
+  na.stance = a.stance;
+  na.landedAt = a.landedAt;
   return na;
 }
 
 function strike(s: GameState, a: Army, targetArmy: number | undefined, targetCell: number | undefined): CommandResult {
-  if (a.units.some((u) => u.type === 'nuclearMissile')) return fail('Use the nuclear strike order');
-  const b = s.map.cells[a.base];
+  const chk = launchCheck(s, a);
+  if (chk) return chk;
+  if (!a.units.some((u) => Object.values(UNITS[u.type].attack).some((v) => v > 0))) return fail('no_attack', 'These aircraft cannot attack');
+  const home = basePos(s, a)!;
   let tx: number;
   let ty: number;
   if (targetArmy !== undefined) {
-    const t = findArmy(s, targetArmy);
-    if (!t || !canSeeArmy(s, a.owner, t)) return fail('Target not visible');
-    if (!isAtWar(s, a.owner, t.owner)) return fail('You are not at war with them');
+    const t = Number.isInteger(targetArmy) ? findArmy(s, targetArmy) : undefined;
+    if (!t || !canSeeArmy(s, a.owner, t)) return fail('not_visible', 'Target not visible');
+    if (!isAtWar(s, a.owner, t.owner)) return fail('not_at_war', 'You are not at war with them', { nation: t.owner });
     tx = t.x;
     ty = t.y;
   } else if (targetCell !== undefined && validCell(s, targetCell)) {
     const p = s.provinces[targetCell];
     const c = s.map.cells[targetCell];
-    if (p && !isAtWar(s, a.owner, p.owner) && !s.armies.some((t) => isAtWar(s, a.owner, t.owner) && dist(t.x, t.y, c.x, c.y) < 20))
-      return fail('No hostile target there');
+    const hostileHere = s.armies.some((t) => t.domain !== 'air' && isAtWar(s, a.owner, t.owner) && dist(t.x, t.y, c.x, c.y) < 25 && canSeeArmy(s, a.owner, t));
+    if (!(p && isAtWar(s, a.owner, p.owner)) && !hostileHere) return fail('no_target', 'No hostile target there');
     tx = c.x;
     ty = c.y;
-  } else return fail('Invalid target');
-  if (dist(b.x, b.y, tx, ty) > airRange(s, a)) return fail('Out of range');
-  a.order = { kind: 'airStrike', targetArmy, targetCell: targetArmy === undefined ? targetCell : undefined, struck: false };
+  } else return fail('invalid_target', 'Invalid target');
+  if (dist(home.x, home.y, tx, ty) > airRange(s, a)) return fail('out_of_range', 'Out of operational range');
+  launch(a, { kind: 'airStrike', targetArmy, targetCell: targetArmy === undefined ? targetCell : undefined });
   return OK;
 }
 
-export { primaryBuilding, BUILDINGS };
+export { BUILDINGS, isAllied, friendlyProvince, RES_KEYS };

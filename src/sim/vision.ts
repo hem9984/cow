@@ -1,14 +1,19 @@
+// Fog of war (spec 12): per-nation visibility derived from owned territory,
+// sensor range, reconnaissance and authorised allies. Submarines need
+// compatible detection.
+
 import { PROVINCE_VIEW, RADAR_VIEW } from './constants';
 import { UNITS } from './data/units';
 import type { Army, GameState } from './types';
-import { isAllied } from './util';
+import { bEff, decodeBits, encodeBits, isAllied } from './util';
 
-/** Nations whose intelligence `n` receives (itself, coalition partners, shared vision). */
+/** Nations whose intelligence `n` receives (itself, coalition partners, shared intelligence). */
 export function viewers(s: GameState, n: number): number[] {
   const out = [n];
+  if (n < 0 || !s.nations[n]) return out;
   for (let i = 0; i < s.nations.length; i++) {
     if (i === n || !s.nations[i].alive) continue;
-    if (isAllied(s, n, i) || s.sharedVision[i][n]) out.push(i);
+    if (isAllied(s, n, i) || s.sharedVision[i]?.[n]) out.push(i);
   }
   return out;
 }
@@ -71,22 +76,46 @@ function markRadius(s: GameState, vis: Uint8Array, x: number, y: number, r: numb
   const y0 = Math.floor((y - r - pad) / g.size);
   const y1 = Math.floor((y + r + pad) / g.size);
   const cells = s.map.cells;
+  const rr = (r + 20) * (r + 20);
   for (let gx = x0; gx <= x1; gx++) {
     for (let gy = y0; gy <= y1; gy++) {
       const b = g.buckets.get(gx * 10000 + gy);
       if (!b) continue;
       for (const id of b) {
         const c = cells[id];
-        if (Math.hypot(c.x - x, c.y - y) <= r + 20) vis[id] = 1;
+        const dx = c.x - x;
+        const dy = c.y - y;
+        if (dx * dx + dy * dy <= rr) vis[id] = 1;
       }
     }
   }
 }
 
-function armyView(a: Army): number {
+export function armyDetection(a: Army): number {
   let v = 0;
-  for (const u of a.units) v = Math.max(v, UNITS[u.type].view);
+  for (const u of a.units) v = Math.max(v, UNITS[u.type].detection);
   return v;
+}
+
+interface VisionEntry {
+  vis: Uint8Array;
+  own: Set<number>;
+}
+const visionCache = new WeakMap<GameState, { tick: number; armies: number; map: Map<number, VisionEntry> }>();
+
+/** Visible cells and allied set for a nation, cached for the current tick. */
+export function visionOf(s: GameState, n: number): VisionEntry {
+  let c = visionCache.get(s);
+  if (!c || c.tick !== s.tick || c.armies !== s.armies.length) {
+    c = { tick: s.tick, armies: s.armies.length, map: new Map() };
+    visionCache.set(s, c);
+  }
+  let e = c.map.get(n);
+  if (!e) {
+    e = { vis: computeVision(s, n, false), own: new Set(viewers(s, n)) };
+    c.map.set(n, e);
+  }
+  return e;
 }
 
 /** Computes the set of visible cells for a nation (1 = visible). */
@@ -102,50 +131,75 @@ export function computeVision(s: GameState, n: number, allowSpectator = true): U
     const c = s.map.cells[p.id];
     vis[p.id] = 1;
     for (const nb of c.neighbors) vis[nb] = 1;
-    const radar = p.buildings.radar ?? 0;
-    markRadius(s, vis, c.x, c.y, PROVINCE_VIEW + radar * RADAR_VIEW);
+    markRadius(s, vis, c.x, c.y, PROVINCE_VIEW + bEff(p, 'radar') * RADAR_VIEW);
   }
   for (const a of s.armies) {
-    if (!set.has(a.owner)) continue;
-    markRadius(s, vis, a.x, a.y, armyView(a));
+    if (!set.has(a.owner) || a.carriedBy !== undefined) continue;
+    markRadius(s, vis, a.x, a.y, armyDetection(a));
   }
-  for (const v of vs) {
-    for (const sp of s.nations[v].spies) {
-      if (sp.cell < 0 || sp.arriveAt > s.tick || sp.mission !== 'intel') continue;
-      const c = s.map.cells[sp.cell];
-      markRadius(s, vis, c.x, c.y, 90);
+  if (s.settings.features.espionage) {
+    for (const v of vs) {
+      for (const sp of s.nations[v].spies) {
+        if (sp.cell < 0 || sp.arriveAt > s.tick || sp.mission !== 'intel') continue;
+        const c = s.map.cells[sp.cell];
+        markRadius(s, vis, c.x, c.y, 90);
+      }
     }
   }
   return vis;
 }
 
-/** Whether `n` currently has eyes on army `a` (used to validate attack orders). */
-export function canSeeArmy(s: GameState, n: number, a: Army): boolean {
-  const own = new Set(viewers(s, n));
-  if (own.has(a.owner)) return true;
-  return armyVisible(s, n, a, computeVision(s, n, false), own, false);
+/** Update a nation's explored bitset with currently visible cells. */
+export function updateExplored(s: GameState): void {
+  for (const nat of s.nations) {
+    if (!nat.alive) continue;
+    const vis = visionOf(s, nat.id).vis;
+    const ex = decodeBits(nat.explored, s.map.cells.length);
+    let changed = false;
+    for (let i = 0; i < vis.length; i++) {
+      if (vis[i] && !ex[i]) {
+        ex[i] = 1;
+        changed = true;
+      }
+    }
+    if (changed) nat.explored = encodeBits(ex);
+  }
+}
+
+/** Submarine detection by any sensor of the given nations. */
+export function subDetected(s: GameState, own: Set<number>, a: Army): boolean {
+  for (const b of s.armies) {
+    if (!own.has(b.owner) || b.carriedBy !== undefined) continue;
+    let r = 0;
+    for (const u of b.units) r = Math.max(r, UNITS[u.type].detectsSubs ?? 0);
+    if (r && Math.hypot(b.x - a.x, b.y - a.y) <= r) return true;
+  }
+  for (const p of s.provinces) {
+    if (!p || !own.has(p.owner) || !p.buildings.radar) continue;
+    const c = s.map.cells[p.id];
+    if (Math.hypot(c.x - a.x, c.y - a.y) < bEff(p, 'radar') * 30) return true;
+  }
+  return false;
+}
+
+export function isStealthy(a: Army): boolean {
+  return a.units.length > 0 && a.units.every((u) => UNITS[u.type].stealth);
 }
 
 /** Whether nation `n` can see army `a` given its visible cells. */
 export function armyVisible(s: GameState, n: number, a: Army, vis: Uint8Array, own: Set<number>, allowSpectator = true): boolean {
   if (own.has(a.owner) || s.over) return true;
   if (n < 0 || !s.nations[n]?.alive) return allowSpectator;
+  if (a.carriedBy !== undefined) return false; // cargo is hidden inside its fleet
   if (!vis[nearestCell(s, a.x, a.y)]) return false;
-  const stealthy = a.units.length > 0 && a.units.every((u) => UNITS[u.type].stealth);
-  if (stealthy) {
-    // Submarines are only spotted at close range or by radar.
-    for (const b of s.armies) {
-      if (!own.has(b.owner)) continue;
-      const d = Math.hypot(b.x - a.x, b.y - a.y);
-      const hunter = b.units.some((u) => u.type === 'destroyer' || u.type === 'navalBomber');
-      if (d < (hunter ? 60 : 25)) return true;
-    }
-    for (const p of s.provinces) {
-      if (!p || !own.has(p.owner) || !p.buildings.radar) continue;
-      const c = s.map.cells[p.id];
-      if (Math.hypot(c.x - a.x, c.y - a.y) < p.buildings.radar * 30) return true;
-    }
-    return false;
-  }
+  if (isStealthy(a)) return subDetected(s, own, a);
   return true;
+}
+
+/** Whether `n` currently has eyes on army `a` (used to validate orders). */
+export function canSeeArmy(s: GameState, n: number, a: Army): boolean {
+  if (n < 0) return true; // insurgents act locally
+  const v = visionOf(s, n);
+  if (v.own.has(a.owner)) return true;
+  return armyVisible(s, n, a, v.vis, v.own, false);
 }

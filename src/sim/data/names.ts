@@ -39,7 +39,41 @@ export function provinceName(rng: Rng, used: Set<string>, city: boolean): string
 }
 
 export const NATION_COLORS = [
-  '#c0392b', '#2e86c1', '#d4ac0d', '#8e44ad', '#e67e22', '#27ae60',
-  '#e84393', '#7f8c8d', '#795548', '#00a8b5', '#9aa82b', '#34495e',
-  '#ff7f50', '#5b2c6f', '#76d7c4', '#f5cba7',
+  '#b03a2e', '#2e78b0', '#c9a227', '#7d4a9e', '#d9772b', '#2f8f57',
+  '#c2508a', '#6f7d7e', '#7b5a45', '#1f9aa6', '#8f9b32', '#3c5370',
+  '#e07a5f', '#5b3a73', '#5fb8a6', '#d8b48c',
 ];
+
+function hslHex(h: number, s: number, l: number): string {
+  s /= 100;
+  l /= 100;
+  const k = (n: number) => (n + h / 30) % 12;
+  const a = s * Math.min(l, 1 - l);
+  const f = (n: number) => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+  return '#' + [f(0), f(8), f(4)].map((x) => Math.round(x * 255).toString(16).padStart(2, '0')).join('');
+}
+
+/** A palette of at least `count` distinguishable, muted nation colours. */
+export function nationPalette(count: number): string[] {
+  const out = [...NATION_COLORS];
+  let i = 0;
+  while (out.length < count) {
+    const hue = (i * 137.508) % 360;
+    const ring = Math.floor(i / 12) % 3;
+    out.push(hslHex(hue, [48, 38, 58][ring], [46, 58, 36][ring]));
+    i++;
+  }
+  return out;
+}
+
+/** Short unique code for a nation name (shown on unit markers). */
+export function nationCode(name: string, used: Set<string>): string {
+  const letters = name.toUpperCase().replace(/[^A-Z]/g, '');
+  const cands = [letters.slice(0, 3), letters[0] + letters.slice(-2), letters.slice(0, 2) + letters.slice(-1)];
+  for (const c of cands) if (c.length === 3 && !used.has(c)) return used.add(c), c;
+  for (let n = 0; n < 1000; n++) {
+    const c = letters.slice(0, 2) + String(n % 10);
+    if (!used.has(c)) return used.add(c), c;
+  }
+  return letters.slice(0, 3);
+}

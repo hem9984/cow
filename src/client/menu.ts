@@ -1,7 +1,9 @@
-import { createGame } from '../sim/setup';
+import { createGame, type CreateOptions } from '../sim/setup';
 import { DOCTRINES, DOCTRINE_IDS, type DoctrineId } from '../sim/data/doctrines';
-import type { Difficulty, GameSettings, GameState, MapData } from '../sim/types';
-import { nationVP, provinceCount } from '../sim/util';
+import { SCENARIOS, SCENARIO_BY_ID, VICTORY_MODE_NAMES, type VictoryMode } from '../sim/data/scenarios';
+import { SPEED_NAMES } from '../sim/constants';
+import type { Difficulty, GameSettings, GameState, MapData, SpeedPreset } from '../sim/types';
+import { nationStars, provinceCount, totalStars } from '../sim/util';
 import type { Snapshot } from '../sim/view';
 import { GameApp } from './app';
 import { clear, h } from './dom';
@@ -11,20 +13,23 @@ import { swatch } from './ui/common';
 
 const TITLE = 'IRON FRONT 24';
 const NAME_KEY = 'ironfront24.playerName';
-const TOKENS_KEY = 'ironfront24.tokens';
+const TOKENS_KEY = 'ironfront24.tokens.v2';
 
 let screen: HTMLElement | null = null;
 let app: GameApp | null = null;
 let connecting = false;
+let pollTimer = 0;
 
 function show(el: HTMLElement): void {
+  window.clearInterval(pollTimer);
   screen?.remove();
   screen = h('div', { class: 'screen' }, h('div', { class: 'wrap' }, el));
   document.body.append(screen);
+  screen.scrollTop = 0;
 }
 
 function header(): HTMLElement {
-  return h('div', null, h('h1', { class: 'title' }, TITLE), h('div', { class: 'subtitle' }, 'Real-time world war grand strategy — one full war in 24 hours.'));
+  return h('div', null, h('h1', { class: 'title' }, TITLE), h('div', { class: 'subtitle' }, 'Real-time WWII-era grand strategy — from 40-minute blitzes to multi-day campaigns.'));
 }
 
 export function mainMenu(): void {
@@ -39,23 +44,16 @@ export function mainMenu(): void {
       h(
         'div',
         { class: 'card menu-buttons' },
-        meta
-          ? h(
-              'button',
-              { class: 'primary', onclick: continueGame },
-              `Continue: ${meta.nation} (day ${meta.day})`,
-              h('div', { class: 'small muted' }, `saved ${new Date(meta.savedAt).toLocaleString()}`),
-            )
-          : null,
+        meta ? h('button', { class: 'primary', onclick: continueGame }, `Continue: ${meta.nation} (day ${meta.day})`, h('div', { class: 'small muted' }, `saved ${new Date(meta.savedAt).toLocaleString()}`)) : null,
         h('button', { class: meta ? '' : 'primary', onclick: newGameScreen }, 'New single-player game'),
-        h('button', { onclick: lobbyScreen }, 'Multiplayer'),
+        h('button', { onclick: () => lobbyScreen() }, 'Multiplayer'),
         h('button', { onclick: () => helpScreen() }, 'How to play'),
       ),
       h(
         'div',
         { class: 'card small muted' },
-        'Command a nation in a procedurally generated world. Build an economy, research weapons, forge coalitions and conquer victory points before the 24 days run out. ',
-        'Single-player games pause when you close the tab and can be sped up; multiplayer games run on the server in real time.',
+        'Command a nation in a procedurally generated world: build an economy, research equipment, forge coalitions and capture major cities — each worth 10 victory stars. ',
+        'Single-player games pause when you leave and can be sped up; multiplayer matches run on the server for up to 100 players.',
       ),
     ),
   );
@@ -68,7 +66,7 @@ function helpScreen(): void {
 function continueGame(): void {
   const sess = LocalSession.load();
   if (!sess) {
-    alert('The saved game could not be loaded.');
+    alert('The saved game could not be loaded (it may be from an older version).');
     deleteSave();
     mainMenu();
     return;
@@ -78,27 +76,172 @@ function continueGame(): void {
 
 function startApp(session: LocalSession | RemoteSession): void {
   app?.dispose();
+  window.clearInterval(pollTimer);
   screen?.remove();
   screen = null;
   app = new GameApp(session, () => mainMenu());
-  // Test/debug hook.
   if (import.meta.env.DEV || location.search.includes('debug')) (window as unknown as { __app: GameApp }).__app = app;
+}
+
+// ---------------------------------------------------------------------------
+// Match settings form (shared by single-player and hosting)
+
+interface SettingsForm {
+  el: HTMLElement;
+  read(): CreateOptions & { mode: VictoryMode };
+}
+
+function settingsForm(multiplayer: boolean): SettingsForm {
+  const scenario = h('select', { 'aria-label': 'Scenario' }, ...SCENARIOS.map((s) => h('option', { value: s.id }, s.name))) as HTMLSelectElement;
+  scenario.value = multiplayer ? 'continental' : 'regional';
+  const desc = h('div', { class: 'small muted' });
+  const speed = h('select', null, ...(Object.keys(SPEED_NAMES) as SpeedPreset[]).map((k) => h('option', { value: k }, SPEED_NAMES[k]))) as HTMLSelectElement;
+  const mode = h('select', null, ...(Object.keys(VICTORY_MODE_NAMES) as VictoryMode[]).map((k) => h('option', { value: k }, VICTORY_MODE_NAMES[k]))) as HTMLSelectElement;
+  const diff = h('select', null, h('option', { value: 'easy' }, 'Easy'), h('option', { value: 'normal' }, 'Normal'), h('option', { value: 'hard' }, 'Hard')) as HTMLSelectElement;
+  diff.value = 'normal';
+  const seed = h('input', { type: 'number', value: Math.floor(Math.random() * 1e6), inputmode: 'numeric' }) as HTMLInputElement;
+  // Custom-mode controls.
+  const nations = h('input', { type: 'number', min: 2, max: 100, value: 8, inputmode: 'numeric' }) as HTMLInputElement;
+  const size = h('select', null, ...['tiny', 'small', 'medium', 'large', 'world'].map((v) => h('option', { value: v }, v[0].toUpperCase() + v.slice(1)))) as HTMLSelectElement;
+  const starT = h('input', { type: 'number', min: 0, step: 10, placeholder: 'auto', inputmode: 'numeric' }) as HTMLInputElement;
+  const coalT = h('input', { type: 'number', min: 0, step: 10, placeholder: 'auto', inputmode: 'numeric' }) as HTMLInputElement;
+  const days = h('input', { type: 'number', min: 0, max: 200, value: 24, inputmode: 'numeric' }) as HTMLInputElement;
+  const cap = h('input', { type: 'number', min: 2, max: 100, value: 10, inputmode: 'numeric' }) as HTMLInputElement;
+  const forces = h('select', null, h('option', { value: 'light' }, 'Light'), h('option', { value: 'standard' }, 'Standard'), h('option', { value: 'heavy' }, 'Heavy'), h('option', { value: 'none' }, 'None')) as HTMLSelectElement;
+  forces.value = 'standard';
+  const res = h('select', null, h('option', { value: 0.5 }, '×0.5'), h('option', { value: 1 }, '×1'), h('option', { value: 2 }, '×2')) as HTMLSelectElement;
+  res.value = '1';
+  const unclaimed = h('select', null, h('option', { value: 'ai' }, 'AI controllers'), h('option', { value: 'neutral' }, 'Neutral (defend only)')) as HTMLSelectElement;
+  const feats: [keyof GameSettings['features'], string][] = [
+    ['doctrines', 'Military doctrines'],
+    ['espionage', 'Espionage'],
+    ['insurgency', 'Morale-driven insurgency'],
+    ['market', 'Resource market'],
+    ['implicitTransports', 'Landing craft at any coast'],
+  ];
+  const featBoxes = feats.map(([k, label]) => {
+    const cb = h('input', { type: 'checkbox', checked: true }) as HTMLInputElement;
+    return { k, cb, el: h('label', { class: 'setting inline' }, cb, label) };
+  });
+  const custom = h(
+    'div',
+    { class: 'form-grid custom' },
+    h('label', null, 'Nations'),
+    nations,
+    h('label', null, 'Map size'),
+    size,
+    h('label', null, 'Star threshold'),
+    starT,
+    h('label', null, 'Coalition threshold'),
+    coalT,
+    h('label', null, 'Time limit (days, 0 = none)'),
+    days,
+    h('label', null, 'Coalition size cap'),
+    cap,
+    h('label', null, 'Starting forces'),
+    forces,
+    h('label', null, 'Starting resources'),
+    res,
+    h('label', null, 'Optional features'),
+    h('div', null, ...featBoxes.map((f) => f.el)),
+  );
+  const sync = () => {
+    const sc = SCENARIO_BY_ID[scenario.value];
+    desc.textContent = sc.description;
+    speed.value = sc.speed;
+    nations.value = String(sc.nations);
+    size.value = sc.mapSize;
+  };
+  scenario.addEventListener('change', sync);
+  const toggle = () => (custom.style.display = mode.value === 'custom' ? '' : 'none');
+  mode.addEventListener('change', toggle);
+  sync();
+  toggle();
+  const el = h(
+    'div',
+    null,
+    h(
+      'div',
+      { class: 'form-grid' },
+      h('label', null, 'Scenario'),
+      h('div', null, scenario, desc),
+      h('label', null, 'Speed'),
+      speed,
+      h('label', null, 'Victory'),
+      mode,
+      h('label', null, 'AI difficulty'),
+      diff,
+      multiplayer ? h('label', null, 'Unclaimed countries') : null,
+      multiplayer ? unclaimed : null,
+      h('label', null, 'Map seed'),
+      seed,
+    ),
+    custom,
+  );
+  return {
+    el,
+    read() {
+      const m = mode.value as VictoryMode;
+      const opts: CreateOptions & { mode: VictoryMode } = {
+        scenario: scenario.value,
+        speed: speed.value as SpeedPreset,
+        mode: m,
+        difficulty: diff.value as Difficulty,
+        seed: Math.abs(Math.floor(Number(seed.value) || 1)),
+        unclaimed: unclaimed.value as 'ai' | 'neutral',
+      };
+      if (m === 'ffa') opts.coalitions = false;
+      if (m === 'custom') {
+        opts.nations = Math.max(2, Math.min(100, Number(nations.value) || 8));
+        opts.mapSize = size.value as GameSettings['mapSize'];
+        opts.coalitionCap = Math.max(2, Number(cap.value) || 10);
+        opts.startForces = forces.value as GameSettings['startForces'];
+        opts.startResources = Number(res.value);
+        opts.features = Object.fromEntries(featBoxes.map((f) => [f.k, f.cb.checked])) as unknown as GameSettings['features'];
+        opts.victory = {
+          starThreshold: starT.value === '' ? -1 : Math.max(0, Number(starT.value)),
+          coalitionThreshold: coalT.value === '' ? -1 : Math.max(0, Number(coalT.value)),
+          totalConquest: true,
+          timeLimitDays: Math.max(0, Number(days.value) || 0),
+          tieRule: 'lowestId',
+        };
+        opts.playerCap = opts.nations;
+      }
+      return opts;
+    },
+  };
+}
+
+/** Resolve "auto" (-1) thresholds and validate them against the map's stars. */
+function finalizeVictory(opts: CreateOptions & { mode: VictoryMode }): CreateOptions {
+  if (!opts.victory) return opts;
+  const v = { ...opts.victory };
+  const auto = createGame({ ...opts, victory: undefined, mode: 'standard' }).settings.victory;
+  if (v.starThreshold < 0) v.starThreshold = auto.starThreshold;
+  if (v.coalitionThreshold < 0) v.coalitionThreshold = auto.coalitionThreshold;
+  return { ...opts, victory: v };
+}
+
+function rulesSummary(s: GameSettings, stars: number): HTMLElement {
+  const v = s.victory;
+  const items: string[] = [];
+  if (v.starThreshold) items.push(`Individual victory at ★${v.starThreshold} of ${stars}`);
+  if (v.coalitionThreshold && s.coalitions) items.push(`Coalition victory at ★${v.coalitionThreshold}`);
+  if (v.totalConquest) items.push('Total conquest wins');
+  if (v.timeLimitDays) items.push(`Time limit: ${v.timeLimitDays} game days (most stars wins)`);
+  items.push(s.coalitions ? `Coalitions up to ${s.coalitionCap} members` : 'Free-for-all: no formal coalitions');
+  items.push(`Speed: ${SPEED_NAMES[s.speed]}`);
+  const f = Object.entries(s.features).filter(([, on]) => on).map(([k]) => k);
+  items.push(`Features: ${f.join(', ') || 'core rules only'}`);
+  return h('ul', { class: 'small rules' }, ...items.map((t) => h('li', null, t)));
 }
 
 // ---------------------------------------------------------------------------
 // Single-player setup
 
 function newGameScreen(): void {
-  const nations = h('select', null, ...[4, 6, 8, 10, 12].map((n) => h('option', { value: n }, `${n} nations`))) as HTMLSelectElement;
-  nations.value = '8';
-  const size = h('select', null, h('option', { value: 'small' }, 'Small'), h('option', { value: 'medium' }, 'Medium'), h('option', { value: 'large' }, 'Large')) as HTMLSelectElement;
-  size.value = 'medium';
-  const diff = h('select', null, h('option', { value: 'easy' }, 'Easy'), h('option', { value: 'normal' }, 'Normal'), h('option', { value: 'hard' }, 'Hard')) as HTMLSelectElement;
-  diff.value = 'normal';
-  const share = h('select', null, ...[0.5, 0.6, 0.7].map((v) => h('option', { value: v }, `${v * 100}% of VP`))) as HTMLSelectElement;
-  share.value = '0.6';
-  const days = h('select', null, h('option', { value: 24 }, '24 days (standard, 24 h at 1×)'), h('option', { value: 12 }, '12 days (short)'), h('option', { value: 6 }, '6 days (skirmish)')) as HTMLSelectElement;
-  const seed = h('input', { type: 'number', value: Math.floor(Math.random() * 1e6) }) as HTMLInputElement;
+  const form = settingsForm(false);
+  const err = h('div', { class: 'bad small' });
   show(
     h(
       'div',
@@ -108,22 +251,8 @@ function newGameScreen(): void {
         'div',
         { class: 'card' },
         h('h3', null, 'New single-player game'),
-        h(
-          'div',
-          { class: 'form-grid' },
-          h('label', null, 'Nations'),
-          nations,
-          h('label', null, 'Map size'),
-          size,
-          h('label', null, 'AI difficulty'),
-          diff,
-          h('label', null, 'Victory target'),
-          share,
-          h('label', null, 'Game length'),
-          days,
-          h('label', null, 'Map seed'),
-          seed,
-        ),
+        form.el,
+        err,
         h(
           'div',
           { class: 'row', style: 'margin-top:14px' },
@@ -133,17 +262,15 @@ function newGameScreen(): void {
             {
               class: 'primary',
               onclick: () => {
-                const settings: Partial<GameSettings> = {
-                  name: 'Single-player',
-                  seed: Math.abs(Math.floor(Number(seed.value) || 1)),
-                  nations: Number(nations.value),
-                  mapSize: size.value as GameSettings['mapSize'],
-                  difficulty: diff.value as Difficulty,
-                  victoryShare: Number(share.value),
-                  days: Number(days.value),
-                };
-                const st = createGame(settings);
-                pickNationScreen(st);
+                try {
+                  const opts = finalizeVictory(form.read());
+                  const st = createGame({ ...opts, name: 'Single-player' });
+                  const total = totalStars(st);
+                  if (st.settings.victory.starThreshold > total) throw new Error(`Star threshold exceeds the ${total} stars on this map`);
+                  pickNationScreen(st);
+                } catch (e) {
+                  err.textContent = (e as Error).message;
+                }
               },
             },
             'Generate world →',
@@ -154,7 +281,7 @@ function newGameScreen(): void {
   );
 }
 
-function drawPreview(canvas: HTMLCanvasElement, map: MapData, owners: (n: number) => number, colors: (n: number) => string, capitals: number[], selected: number): void {
+function drawPreview(canvas: HTMLCanvasElement, map: MapData, owners: (n: number) => number, colors: (n: number) => string, capitals: number[], selected: number, taken: Set<number> = new Set()): void {
   const ctx = canvas.getContext('2d')!;
   const W = (canvas.width = canvas.clientWidth * 2 || 900);
   const H = (canvas.height = canvas.clientHeight * 2 || 340);
@@ -175,7 +302,7 @@ function drawPreview(canvas: HTMLCanvasElement, map: MapData, owners: (n: number
     }
     ctx.closePath();
     ctx.fillStyle = o >= 0 ? colors(o) : '#777';
-    ctx.globalAlpha = selected < 0 || o === selected ? 1 : 0.55;
+    ctx.globalAlpha = selected < 0 || o === selected ? (taken.has(o) && o !== selected ? 0.35 : 1) : 0.45;
     ctx.fill();
     ctx.globalAlpha = 1;
   }
@@ -184,12 +311,10 @@ function drawPreview(canvas: HTMLCanvasElement, map: MapData, owners: (n: number
     ctx.fillStyle = '#ffd54a';
     ctx.strokeStyle = '#000';
     ctx.beginPath();
-    ctx.arc(ox + c.x * sc, oy + c.y * sc, 6, 0, Math.PI * 2);
+    ctx.arc(ox + c.x * sc, oy + c.y * sc, capitals.length > 30 ? 3 : 6, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
   }
-  canvas.onclick = null;
-  void H;
 }
 
 function previewCellAt(canvas: HTMLCanvasElement, map: MapData, e: MouseEvent): number {
@@ -205,57 +330,82 @@ function previewCellAt(canvas: HTMLCanvasElement, map: MapData, e: MouseEvent): 
   let bd = Infinity;
   for (const c of map.cells) {
     const d = (c.x - x) ** 2 + (c.y - y) ** 2;
-    if (d < bd) {
-      bd = d;
-      best = c.id;
-    }
+    if (d < bd) ((bd = d), (best = c.id));
   }
   return best;
 }
 
-function doctrinePicker(): { el: HTMLElement; value: () => DoctrineId } {
+function doctrinePicker(enabled = true): { el: HTMLElement; value: () => DoctrineId } {
   const sel = h('select', null, ...DOCTRINE_IDS.map((d) => h('option', { value: d }, DOCTRINES[d].name))) as HTMLSelectElement;
   const desc = h('span', { class: 'small muted' }, DOCTRINES[sel.value as DoctrineId].summary);
   sel.addEventListener('change', () => (desc.textContent = DOCTRINES[sel.value as DoctrineId].summary));
-  return { el: h('div', { class: 'row', style: 'margin-top:10px' }, h('b', null, 'Doctrine:'), sel, desc), value: () => sel.value as DoctrineId };
+  return { el: enabled ? h('div', { class: 'row', style: 'margin-top:10px' }, h('b', null, 'Doctrine:'), sel, desc) : h('span'), value: () => sel.value as DoctrineId };
+}
+
+interface PickItem {
+  id: number;
+  name: string;
+  color: string;
+  info: string;
+  ok: boolean;
+}
+
+function nationPicker(items: () => PickItem[], onPick: (id: number) => void): { el: HTMLElement; render: (selected: number) => void } {
+  const filter = h('input', { placeholder: 'Search countries…', class: 'filter' }) as HTMLInputElement;
+  const list = h('div', { class: 'nation-list' });
+  let sel = -1;
+  const render = (selected: number) => {
+    sel = selected;
+    clear(list);
+    const q = filter.value.trim().toLowerCase();
+    for (const n of items()) {
+      if (q && !n.name.toLowerCase().includes(q)) continue;
+      list.append(
+        h(
+          'button',
+          { class: 'nation-pick' + (sel === n.id ? ' sel' : '') + (n.ok ? '' : ' taken'), disabled: !n.ok, onclick: () => n.ok && onPick(n.id) },
+          h('div', { class: 'row' }, swatch(n.color), h('b', null, n.name)),
+          h('div', { class: 'small muted' }, n.info),
+        ),
+      );
+    }
+  };
+  filter.addEventListener('input', () => render(sel));
+  return { el: h('div', null, filter, list), render };
 }
 
 function pickNationScreen(st: GameState): void {
   let selected = -1;
-  const doctrine = doctrinePicker();
+  const doctrine = doctrinePicker(st.settings.features.doctrines);
   const canvas = h('canvas', { class: 'preview' }) as HTMLCanvasElement;
-  const list = h('div', { class: 'nation-list' });
   const startBtn = h('button', { class: 'primary', disabled: true }, 'Start game') as HTMLButtonElement;
+  const picker = nationPicker(
+    () =>
+      st.nations.map((n) => ({
+        id: n.id,
+        name: n.name,
+        color: n.color,
+        ok: true,
+        info: `${provinceCount(st, n.id)} provinces · ★${nationStars(st, n.id)} · capital ${st.map.cells[n.capital].name}${st.map.cells[n.capital].coastal ? ' (coastal)' : ''}`,
+      })),
+    (id) => ((selected = id), render()),
+  );
   const render = () => {
     drawPreview(canvas, st.map, (id) => st.provinces[id]?.owner ?? -1, (n) => st.nations[n].color, st.nations.map((n) => n.capital), selected);
-    clear(list);
-    for (const n of st.nations) {
-      const coastal = st.map.cells[n.capital].coastal;
-      list.append(
-        h(
-          'div',
-          { class: 'nation-pick' + (selected === n.id ? ' sel' : ''), onclick: () => ((selected = n.id), render()) },
-          h('div', { class: 'row' }, swatch(n.color), h('b', null, n.name)),
-          h('div', { class: 'small muted' }, `${provinceCount(st, n.id)} provinces · ${nationVP(st, n.id)} VP · capital ${st.map.cells[n.capital].name}${coastal ? ' (coastal)' : ''}`),
-        ),
-      );
-    }
+    picker.render(selected);
     startBtn.disabled = selected < 0;
   };
   canvas.addEventListener('click', (e) => {
-    const c = previewCellAt(canvas, st.map, e);
-    const o = st.provinces[c]?.owner;
-    if (o !== undefined && o >= 0) {
-      selected = o;
-      render();
-    }
+    const o = st.provinces[previewCellAt(canvas, st.map, e)]?.owner;
+    if (o !== undefined && o >= 0) ((selected = o), render());
   });
   startBtn.onclick = () => {
     if (selected < 0) return;
     const nat = st.nations[selected];
     nat.ai = false;
+    nat.passive = false;
     nat.player = localStorage.getItem(NAME_KEY) || 'Commander';
-    nat.doctrine = doctrine.value();
+    if (st.settings.features.doctrines) nat.doctrine = doctrine.value();
     deleteSave();
     const sess = new LocalSession(st, selected);
     sess.save();
@@ -266,8 +416,9 @@ function pickNationScreen(st: GameState): void {
       'div',
       null,
       header(),
-      h('div', { class: 'card' }, h('h3', null, 'Choose your nation'), canvas, h('div', { style: 'margin-top:10px' }, list), doctrine.el),
-      h('div', { class: 'row' }, h('button', { onclick: newGameScreen }, '← Back'), startBtn),
+      h('div', { class: 'card' }, h('h3', null, 'Choose your country'), canvas, h('div', { style: 'margin-top:10px' }, picker.el), doctrine.el),
+      h('div', { class: 'card' }, h('h3', null, 'Match rules'), rulesSummary(st.settings, totalStars(st))),
+      h('div', { class: 'row sticky-actions' }, h('button', { onclick: newGameScreen }, '← Back'), startBtn),
     ),
   );
   requestAnimationFrame(render);
@@ -279,13 +430,14 @@ function pickNationScreen(st: GameState): void {
 interface LobbyGame {
   id: string;
   name: string;
+  status: 'lobby' | 'running' | 'finished';
   day: number;
   nations: number;
   humans: number;
-  maxHumans: number;
-  over: boolean;
-  mapSize: string;
-  difficulty: string;
+  playerCap: number;
+  speed: SpeedPreset;
+  scenario: string;
+  mode: string;
 }
 
 interface StoredToken {
@@ -293,6 +445,7 @@ interface StoredToken {
   nation: number;
   name: string;
   gameName: string;
+  host?: string;
 }
 
 function tokens(): Record<string, StoredToken> {
@@ -305,7 +458,13 @@ function tokens(): Record<string, StoredToken> {
 
 function saveToken(gameId: string, t: StoredToken): void {
   const all = tokens();
-  all[gameId] = t;
+  all[gameId] = { ...all[gameId], ...t };
+  localStorage.setItem(TOKENS_KEY, JSON.stringify(all));
+}
+
+function forgetToken(gameId: string): void {
+  const all = tokens();
+  delete all[gameId];
   localStorage.setItem(TOKENS_KEY, JSON.stringify(all));
 }
 
@@ -326,40 +485,43 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+function playerName(): string {
+  return (localStorage.getItem(NAME_KEY) || '').trim() || 'Commander';
+}
+
 async function lobbyScreen(): Promise<void> {
-  const nameInput = h('input', { value: localStorage.getItem(NAME_KEY) || '', placeholder: 'Your commander name', maxlength: 20 }) as HTMLInputElement;
+  const nameInput = h('input', { value: localStorage.getItem(NAME_KEY) || '', placeholder: 'Your commander name', maxlength: 20, autocomplete: 'nickname' }) as HTMLInputElement;
   nameInput.addEventListener('change', () => localStorage.setItem(NAME_KEY, nameInput.value.trim().slice(0, 20)));
   const listEl = h('div', null, h('div', { class: 'muted' }, 'Loading games…'));
   const mine = tokens();
-  const createCard = h('div', { class: 'card' });
-  const gName = h('input', { placeholder: 'Game name', maxlength: 40, value: 'World War' }) as HTMLInputElement;
-  const gNations = h('select', null, ...[4, 6, 8, 10, 12].map((n) => h('option', { value: n }, `${n}`))) as HTMLSelectElement;
-  gNations.value = '10';
-  const gSize = h('select', null, h('option', { value: 'small' }, 'Small'), h('option', { value: 'medium' }, 'Medium'), h('option', { value: 'large' }, 'Large')) as HTMLSelectElement;
-  gSize.value = 'medium';
-  const gDiff = h('select', null, h('option', { value: 'easy' }, 'Easy AI'), h('option', { value: 'normal' }, 'Normal AI'), h('option', { value: 'hard' }, 'Hard AI')) as HTMLSelectElement;
-  gDiff.value = 'normal';
-  createCard.append(
-    h('h3', null, 'Create a game'),
-    h('div', { class: 'form-grid' }, h('label', null, 'Name'), gName, h('label', null, 'Nations'), gNations, h('label', null, 'Map'), gSize, h('label', null, 'AI'), gDiff),
+  const form = settingsForm(true);
+  const gName = h('input', { placeholder: 'Match name', maxlength: 40, value: 'World War' }) as HTMLInputElement;
+  const err = h('div', { class: 'bad small' });
+  const createCard = h(
+    'div',
+    { class: 'card' },
+    h('h3', null, 'Host a match'),
+    h('div', { class: 'form-grid' }, h('label', null, 'Name'), gName),
+    form.el,
+    err,
     h(
       'button',
       {
         class: 'primary',
         style: 'margin-top:10px',
         onclick: async () => {
+          err.textContent = '';
           try {
-            const r = await api<{ id: string }>('/api/games', {
-              method: 'POST',
-              body: JSON.stringify({ name: gName.value, nations: Number(gNations.value), mapSize: gSize.value, difficulty: gDiff.value }),
-            });
-            joinScreen(r.id);
+            localStorage.setItem(NAME_KEY, nameInput.value.trim().slice(0, 20));
+            const r = await api<{ id: string; hostToken: string }>('/api/games', { method: 'POST', body: JSON.stringify({ ...form.read(), name: gName.value }) });
+            saveToken(r.id, { token: '', nation: -1, name: '', gameName: gName.value, host: r.hostToken });
+            gameLobby(r.id);
           } catch (e) {
-            alert((e as Error).message);
+            err.textContent = (e as Error).message;
           }
         },
       },
-      'Create game',
+      'Create lobby',
     ),
   );
   show(
@@ -372,13 +534,18 @@ async function lobbyScreen(): Promise<void> {
         ? h(
             'div',
             { class: 'card' },
-            h('h3', null, 'Your games'),
+            h('h3', null, 'Your matches'),
             ...Object.entries(mine).map(([id, t]) =>
-              h('div', { class: 'spread', style: 'margin:4px 0' }, h('span', null, `${t.gameName} — playing as ${t.name}`), h('button', { class: 'primary small', onclick: () => connect({ type: 'rejoin', gameId: id, token: t.token }) }, 'Rejoin')),
+              h(
+                'div',
+                { class: 'spread', style: 'margin:4px 0' },
+                h('span', null, `${t.gameName}${t.name ? ' — ' + t.name : ''}`),
+                h('span', { class: 'row' }, h('button', { class: 'primary small', onclick: () => gameLobby(id) }, 'Open'), h('button', { class: 'small', onclick: () => (forgetToken(id), lobbyScreen()) }, 'Forget')),
+              ),
             ),
           )
         : null,
-      h('div', { class: 'card' }, h('div', { class: 'spread' }, h('h3', null, 'Open games'), h('button', { class: 'small', onclick: lobbyScreen }, 'Refresh')), listEl),
+      h('div', { class: 'card' }, h('div', { class: 'spread' }, h('h3', null, 'Open matches'), h('button', { class: 'small', onclick: () => lobbyScreen() }, 'Refresh')), listEl),
       createCard,
       h('button', { onclick: mainMenu }, '← Back'),
     ),
@@ -386,21 +553,18 @@ async function lobbyScreen(): Promise<void> {
   try {
     const games = await api<LobbyGame[]>('/api/games');
     clear(listEl);
-    if (!games.length) listEl.append(h('div', { class: 'muted' }, 'No games yet — create one below.'));
-    const table = h('table', { style: 'width:100%' });
+    if (!games.length) listEl.append(h('div', { class: 'muted' }, 'No matches yet — host one below.'));
     for (const g of games) {
-      table.append(
+      listEl.append(
         h(
-          'tr',
-          null,
-          h('td', null, h('b', null, g.name), h('div', { class: 'small muted' }, `${g.mapSize} map · ${g.difficulty} AI`)),
-          h('td', null, g.over ? 'Finished' : `Day ${g.day}`),
-          h('td', null, `${g.humans}/${g.maxHumans} players`),
-          h('td', null, h('button', { class: 'small primary', disabled: g.over || g.humans >= g.maxHumans, onclick: () => joinScreen(g.id) }, 'Join'), ' ', h('button', { class: 'small', onclick: () => connect({ type: 'spectate', gameId: g.id }) }, 'Watch')),
+          'div',
+          { class: 'game-row' },
+          h('div', null, h('b', null, g.name), h('div', { class: 'small muted' }, `${SCENARIO_BY_ID[g.scenario]?.name ?? g.scenario} · ${SPEED_NAMES[g.speed] ?? g.speed} · ${g.mode}`)),
+          h('div', { class: 'small' }, g.status === 'lobby' ? 'In lobby' : g.status === 'finished' ? 'Finished' : `Day ${g.day}`, h('div', { class: 'muted' }, `${g.humans}/${g.playerCap} players`)),
+          h('div', { class: 'row' }, h('button', { class: 'small primary', disabled: g.status === 'finished', onclick: () => gameLobby(g.id) }, g.status === 'lobby' ? 'Join lobby' : 'Join'), h('button', { class: 'small', onclick: () => connect({ type: 'spectate', gameId: g.id }) }, 'Watch')),
         ),
       );
     }
-    if (games.length) listEl.append(table);
   } catch (e) {
     clear(listEl);
     listEl.append(h('div', { class: 'bad' }, `Multiplayer server unavailable: ${(e as Error).message}. Single-player works offline.`));
@@ -410,11 +574,16 @@ async function lobbyScreen(): Promise<void> {
 interface GameInfo {
   id: string;
   name: string;
+  status: 'lobby' | 'running' | 'finished';
   day: number;
-  nations: { id: number; name: string; color: string; taken: boolean; provinces: number; vp: number; alive: boolean; capital: number }[];
+  settings: GameSettings;
+  totalStars: number;
+  players: { nation: number; name: string }[];
+  nations: { id: number; name: string; color: string; taken: boolean; provinces: number; stars: number; alive: boolean; capital: number }[];
 }
 
-async function joinScreen(gameId: string): Promise<void> {
+/** Waiting room: review settings, claim a country, host starts the match. */
+async function gameLobby(gameId: string): Promise<void> {
   let info: GameInfo;
   let map: MapData;
   let owners: number[];
@@ -424,50 +593,75 @@ async function joinScreen(gameId: string): Promise<void> {
     alert((e as Error).message);
     return lobbyScreen();
   }
+  const tk = tokens()[gameId];
+  if (tk?.token && info.status === 'running') return connect({ type: 'rejoin', gameId, token: tk.token });
   let selected = -1;
-  const doctrine = doctrinePicker();
+  const doctrine = doctrinePicker(info.settings.features.doctrines);
   const canvas = h('canvas', { class: 'preview' }) as HTMLCanvasElement;
-  const list = h('div', { class: 'nation-list' });
-  const joinBtn = h('button', { class: 'primary', disabled: true }, 'Join game') as HTMLButtonElement;
+  const status = h('div', { class: 'small' });
+  const claimBtn = h('button', { class: 'primary', disabled: true }, 'Claim country') as HTMLButtonElement;
+  const startBtn = h('button', { class: 'primary' }, 'Start match') as HTMLButtonElement;
+  const players = h('div', { class: 'small' });
+  const picker = nationPicker(
+    () => info.nations.map((n) => ({ id: n.id, name: n.name, color: n.color, ok: !n.taken && n.alive, info: `${n.provinces} provinces · ★${n.stars}${n.taken ? ' · taken' : ''}${n.alive ? '' : ' · eliminated'}` })),
+    (id) => ((selected = id), render()),
+  );
   const render = () => {
-    drawPreview(canvas, map, (id) => owners[id], (n) => info.nations[n]?.color ?? '#777', info.nations.filter((n) => n.alive).map((n) => n.capital), selected);
-    clear(list);
-    for (const n of info.nations) {
-      const ok = !n.taken && n.alive;
-      list.append(
-        h(
-          'div',
-          { class: 'nation-pick' + (selected === n.id ? ' sel' : '') + (ok ? '' : ' taken'), onclick: () => ok && ((selected = n.id), render()) },
-          h('div', { class: 'row' }, swatch(n.color), h('b', null, n.name)),
-          h('div', { class: 'small muted' }, `${n.provinces} provinces · ${n.vp} VP${n.taken ? ' · taken' : ''}${n.alive ? '' : ' · eliminated'}`),
-        ),
-      );
-    }
-    joinBtn.disabled = selected < 0;
+    const taken = new Set(info.nations.filter((n) => n.taken).map((n) => n.id));
+    drawPreview(canvas, map, (id) => owners[id], (n) => info.nations[n]?.color ?? '#777', info.nations.filter((n) => n.alive).map((n) => n.capital), selected, taken);
+    const mineTk = tokens()[gameId];
+    claimBtn.disabled = selected < 0 || !!mineTk?.token;
+    claimBtn.textContent = mineTk?.token ? `You command ${info.nations[mineTk.nation]?.name}` : 'Claim country';
+    picker.render(selected);
+    status.textContent = info.status === 'lobby' ? `Waiting for the host to start · ${info.players.length}/${info.settings.playerCap} players` : info.status === 'running' ? `Match in progress (day ${info.day})` : 'Match finished';
+    players.replaceChildren(...info.players.map((p) => h('div', null, swatch(info.nations[p.nation]?.color ?? '#777'), ` ${p.name} — ${info.nations[p.nation]?.name}`)));
+    startBtn.style.display = mineTk?.host && info.status === 'lobby' ? '' : 'none';
   };
   canvas.addEventListener('click', (e) => {
-    const c = previewCellAt(canvas, map, e);
-    const o = owners[c];
+    const o = owners[previewCellAt(canvas, map, e)];
     const n = info.nations[o];
-    if (n && !n.taken && n.alive) {
-      selected = o;
-      render();
-    }
+    if (n && !n.taken && n.alive) ((selected = o), render());
   });
-  joinBtn.onclick = () => {
-    const name = (localStorage.getItem(NAME_KEY) || '').trim() || 'Commander';
-    connect({ type: 'join', gameId, nation: selected, name, doctrine: doctrine.value() });
+  claimBtn.onclick = async () => {
+    try {
+      const r = await api<{ token: string; nation: number }>(`/api/games/${gameId}/claim`, { method: 'POST', body: JSON.stringify({ nation: selected, name: playerName(), doctrine: doctrine.value() }) });
+      saveToken(gameId, { token: r.token, nation: r.nation, name: info.nations[r.nation].name, gameName: info.name });
+      info = await api<GameInfo>(`/api/games/${gameId}`);
+      if (info.status === 'running') return connect({ type: 'rejoin', gameId, token: r.token });
+      render();
+    } catch (e) {
+      alert((e as Error).message);
+    }
+  };
+  startBtn.onclick = async () => {
+    try {
+      await api(`/api/games/${gameId}/start`, { method: 'POST', body: JSON.stringify({ hostToken: tokens()[gameId]?.host }) });
+    } catch (e) {
+      alert((e as Error).message);
+    }
   };
   show(
     h(
       'div',
       null,
       header(),
-      h('div', { class: 'card' }, h('h3', null, `${info.name} — day ${info.day}: choose your nation`), canvas, h('div', { style: 'margin-top:10px' }, list), doctrine.el),
-      h('div', { class: 'row' }, h('button', { onclick: lobbyScreen }, '← Back'), joinBtn),
+      h('div', { class: 'card' }, h('h3', null, info.name), status, canvas, h('div', { style: 'margin-top:10px' }, picker.el), doctrine.el),
+      h('div', { class: 'card' }, h('h3', null, 'Match rules'), rulesSummary(info.settings, info.totalStars)),
+      h('div', { class: 'card' }, h('h3', null, 'Players'), players),
+      h('div', { class: 'row sticky-actions' }, h('button', { onclick: () => lobbyScreen() }, '← Back'), claimBtn, startBtn),
     ),
   );
   requestAnimationFrame(render);
+  pollTimer = window.setInterval(async () => {
+    try {
+      info = await api<GameInfo>(`/api/games/${gameId}`);
+      const t = tokens()[gameId];
+      if (info.status === 'running' && t?.token) return connect({ type: 'rejoin', gameId, token: t.token });
+      render();
+    } catch {
+      /* transient */
+    }
+  }, 2000);
 }
 
 function openSocket(hello: Record<string, unknown>): Promise<{ ws: WebSocket; msg: ServerHello }> {
@@ -505,7 +699,8 @@ function openSocket(hello: Record<string, unknown>): Promise<{ ws: WebSocket; ms
 
 export function stateFromSnapshot(map: MapData, snap: Snapshot): GameState {
   return {
-    version: 1,
+    version: 2,
+    matchId: snap.matchId,
     settings: snap.settings,
     map,
     tick: snap.tick,
@@ -517,40 +712,43 @@ export function stateFromSnapshot(map: MapData, snap: Snapshot): GameState {
     relations: snap.relations,
     rightOfWay: snap.rightOfWay,
     sharedVision: snap.sharedVision,
+    nap: snap.nap,
     coalitions: [],
     proposals: [],
     events: [],
+    fx: [],
     chat: [],
     market: snap.market,
     over: snap.over,
     winner: snap.winner,
     warSince: snap.warSince,
+    cmdSeen: {},
+    reports: [],
   };
 }
 
 async function connect(hello: Record<string, unknown>): Promise<void> {
   if (connecting) return;
   connecting = true;
+  window.clearInterval(pollTimer);
   let res: { ws: WebSocket; msg: ServerHello };
   try {
     res = await openSocket(hello);
   } catch (e) {
     connecting = false;
     alert((e as Error).message);
+    if (/Unknown player/i.test((e as Error).message) && typeof hello.gameId === 'string') forgetToken(hello.gameId);
     return lobbyScreen();
   }
   connecting = false;
   const { ws, msg } = res;
-  if (msg.token) {
-    saveToken(msg.gameId, { token: msg.token, nation: msg.nation, name: msg.snapshot.nations[msg.nation]?.name ?? '', gameName: msg.snapshot.settings.name });
-  }
   const state = stateFromSnapshot(msg.map, msg.snapshot);
   const rejoin = msg.token ? { type: 'rejoin', gameId: msg.gameId, token: msg.token } : { type: 'spectate', gameId: msg.gameId };
   const session = new RemoteSession(ws, state, msg.nation, async () => {
     const r = await openSocket(rejoin);
-    return { ws: r.ws, snapshot: r.msg.snapshot };
+    return { ws: r.ws, snapshot: r.msg.snapshot, tps: r.msg.tps };
   });
-  session.applyInitial(msg.snapshot);
+  session.applyInitial(msg.snapshot, msg.tps);
   startApp(session);
 }
 

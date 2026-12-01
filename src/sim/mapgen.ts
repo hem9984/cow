@@ -1,9 +1,9 @@
 import { Delaunay } from 'd3-delaunay';
 import { Rng } from './rng';
-import type { Cell, MapData, ResKey, Terrain } from './types';
+import type { Cell, EdgeType, MapData, MapSize, ResKey, Terrain } from './types';
 import { TERRAIN } from './data/terrain';
 import { provinceName } from './data/names';
-import { VP_CAPITAL, VP_CITY, VP_NORMAL } from './constants';
+import { CITY_STARS } from './constants';
 
 export interface GeneratedMap {
   map: MapData;
@@ -11,10 +11,12 @@ export interface GeneratedMap {
   capitals: number[];
 }
 
-const SIZES = {
-  small: { w: 1800, h: 1150 },
-  medium: { w: 2400, h: 1500 },
-  large: { w: 3000, h: 1850 },
+export const MAP_SIZES: Record<MapSize, { w: number; h: number; name: string }> = {
+  tiny: { w: 1200, h: 800, name: 'Tiny' },
+  small: { w: 1800, h: 1150, name: 'Small' },
+  medium: { w: 2400, h: 1500, name: 'Medium' },
+  large: { w: 3000, h: 1850, name: 'Large' },
+  world: { w: 5600, h: 3300, name: 'World' },
 };
 
 const SPACING = 50;
@@ -124,9 +126,9 @@ function components(cells: Cell[], pred: (c: Cell) => boolean): number[][] {
   return out;
 }
 
-export function generateMap(seed: number, nationCount: number, size: 'small' | 'medium' | 'large'): GeneratedMap {
+export function generateMap(seed: number, nationCount: number, size: MapSize): GeneratedMap {
   const rng = new Rng(seed);
-  const { w, h } = SIZES[size];
+  const { w, h } = MAP_SIZES[size] ?? MAP_SIZES.medium;
 
   // 1. Jittered grid points + Lloyd relaxation.
   let pts: [number, number][] = [];
@@ -173,7 +175,7 @@ export function generateMap(seed: number, nationCount: number, size: 'small' | '
       name: '',
       isCity: false,
       resource: 'food' as ResKey,
-      vp: 0,
+      stars: 0,
       island: -1,
     };
   });
@@ -181,7 +183,7 @@ export function generateMap(seed: number, nationCount: number, size: 'small' | '
   // 2. Elevation from continent blobs + fractal noise.
   const elevNoise = new ValueNoise(rng);
   const moistNoise = new ValueNoise(rng);
-  const blobCount = Math.max(4, Math.round(nationCount / 2) + rng.int(0, 1));
+  const blobCount = Math.max(4, Math.min(Math.round(nationCount / 2), Math.round((w * h) / 400000)) + rng.int(0, 1));
   const blobs: { x: number; y: number; r: number }[] = [];
   for (let i = 0; i < blobCount * 6 && blobs.length < blobCount; i++) {
     const b = { x: rng.range(w * 0.12, w * 0.88), y: rng.range(h * 0.15, h * 0.85), r: rng.range(0.24, 0.36) * Math.min(w, h) };
@@ -216,6 +218,7 @@ export function generateMap(seed: number, nationCount: number, size: 'small' | '
   const q = (f: number) => landElev[Math.floor(landElev.length * f)];
   const mountain = q(0.9);
   const hill = q(0.75);
+  const low = q(0.18);
   for (const c of cells) {
     if (!c.land) continue;
     const e = elev[c.id];
@@ -226,12 +229,13 @@ export function generateMap(seed: number, nationCount: number, size: 'small' | '
     else if (e >= hill) t = 'hills';
     else if (lat > 0.8) t = 'tundra';
     else if (lat < 0.35 && m > 0.58) t = 'jungle';
+    else if (e <= low && m > 0.55) t = 'marsh';
     else if (m < 0.38 && lat < 0.7) t = 'desert';
     else if (m > 0.52) t = 'forest';
     else t = 'plains';
     c.terrain = t;
     c.resource = TERRAIN[t].resource;
-    if (rng.chance(0.25)) c.resource = rng.pick<ResKey>(['food', 'goods', 'metal', 'oil', 'rare', 'food']);
+    if (rng.chance(0.25)) c.resource = rng.pick<ResKey>(['food', 'goods', 'steel', 'oil', 'food', 'steel']);
   }
   for (const c of cells) if (c.land) c.coastal = c.neighbors.some((n) => !cells[n].land);
 
@@ -329,7 +333,7 @@ export function generateMap(seed: number, nationCount: number, size: 'small' | '
       count++;
     }
     // Guarantee every nation has every resource at least twice.
-    const resList: ResKey[] = ['food', 'goods', 'metal', 'oil', 'rare'];
+    const resList: ResKey[] = ['food', 'goods', 'steel', 'oil'];
     for (const r of resList) {
       const have = mine.filter((c) => c.resource === r).length;
       const need = Math.max(0, 2 - have);
@@ -343,8 +347,12 @@ export function generateMap(seed: number, nationCount: number, size: 'small' | '
   for (const c of landCells) {
     if (c.isCity) c.terrain = 'urban';
     c.name = provinceName(rng, used, c.isCity);
-    c.vp = capitals.includes(c.id) ? VP_CAPITAL : c.isCity ? VP_CITY : VP_NORMAL;
+    // Eligible major cities (capitals included) award exactly 10 stars; other provinces none.
+    c.stars = c.isCity ? CITY_STARS : 0;
   }
+  // Water bodies.
+  components(cells, (c) => !c.land).forEach((comp, i) => comp.forEach((id) => (cells[id].island = i)));
+  addStraits(cells);
   // Sea names: group into named seas by coarse grid.
   for (const c of cells) {
     if (c.land) continue;
@@ -381,4 +389,72 @@ function nameSeas(cells: Cell[], rng: Rng): void {
     }
   }
   for (const s of sea) s.name = assigned.get(s.id) ?? 'Open Sea';
+}
+
+/**
+ * Straits: one-hop land crossings between different landmasses separated by a
+ * single narrow sea zone. Land armies cross them without embarking.
+ */
+function addStraits(cells: Cell[]): void {
+  const linked = new Set<string>();
+  for (const sea of cells) {
+    if (sea.land) continue;
+    const shores = sea.neighbors.filter((n) => cells[n].land);
+    for (let i = 0; i < shores.length; i++) {
+      for (let j = i + 1; j < shores.length; j++) {
+        const a = cells[shores[i]];
+        const b = cells[shores[j]];
+        if (a.island === b.island) continue;
+        if (Math.hypot(a.x - b.x, a.y - b.y) > SPACING * 1.7) continue;
+        const key = Math.min(a.island, b.island) + ':' + Math.max(a.island, b.island);
+        if (linked.has(key)) continue;
+        linked.add(key);
+        (a.straits ??= []).push(b.id);
+        (b.straits ??= []).push(a.id);
+      }
+    }
+  }
+}
+
+/** Land neighbours of a cell including strait crossings. */
+export function landNeighbors(c: Cell): number[] {
+  return c.straits ? [...c.neighbors, ...c.straits] : c.neighbors;
+}
+
+export function edgeType(map: MapData, a: number, b: number): EdgeType | null {
+  const ca = map.cells[a];
+  const cb = map.cells[b];
+  if (!ca || !cb) return null;
+  if (ca.straits?.includes(b)) return 'strait';
+  if (!ca.neighbors.includes(b)) return null;
+  if (ca.land && cb.land) return 'land';
+  if (!ca.land && !cb.land) return 'sea';
+  return 'embarkation';
+}
+
+/** Validates map invariants (spec 01). Returns a list of problems (empty = valid). */
+export function validateMap(map: MapData): string[] {
+  const errors: string[] = [];
+  const cells = map.cells;
+  cells.forEach((c, i) => {
+    if (c.id !== i) errors.push(`cell index ${i} has id ${c.id}`);
+    if (c.poly.length < 6 || c.poly.length % 2) errors.push(`cell ${c.id} has a degenerate polygon`);
+    if (!Number.isFinite(c.x) || !Number.isFinite(c.y)) errors.push(`cell ${c.id} has no centroid`);
+    for (const n of c.neighbors) {
+      if (!cells[n]) errors.push(`cell ${c.id} has unknown neighbour ${n}`);
+      else if (!cells[n].neighbors.includes(c.id)) errors.push(`adjacency ${c.id}->${n} is not symmetric`);
+      if (n === c.id) errors.push(`cell ${c.id} neighbours itself`);
+    }
+    for (const n of c.straits ?? []) if (!cells[n]?.straits?.includes(c.id)) errors.push(`strait ${c.id}->${n} is not symmetric`);
+    if (c.land && c.island < 0) errors.push(`land cell ${c.id} has no landmass`);
+    if (c.stars !== 0 && c.stars !== CITY_STARS) errors.push(`cell ${c.id} awards ${c.stars} stars`);
+    if (c.stars && !c.isCity) errors.push(`non-city ${c.id} awards stars`);
+  });
+  const names = new Set<string>();
+  for (const c of cells) {
+    if (!c.land) continue;
+    if (names.has(c.name)) errors.push(`duplicate province name ${c.name}`);
+    names.add(c.name);
+  }
+  return errors;
 }
