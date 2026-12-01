@@ -1,5 +1,5 @@
 import { applyCommand } from '../sim/commands';
-import { GAME_DAY, SPEED_TPS } from '../sim/constants';
+import { GAME_DAY, SPEED_TPS, STATE_VERSION } from '../sim/constants';
 import { deserializeState, serializeState } from '../sim/setup';
 import { step, touchPlayer } from '../sim/tick';
 import type { Army, Command, CommandResult, GameState, MapData } from '../sim/types';
@@ -305,7 +305,7 @@ export class RemoteSession implements GameSession {
 
   send(cmd: Command): Promise<CommandResult> {
     const cid = cmd.cid ?? newCid();
-    const full = { ...cmd, cid };
+    const full = { ...cmd, cid, v: STATE_VERSION };
     return new Promise((resolve) => {
       this.pending.set(cid, { cmd: full, resolve, sentAt: Date.now() });
       if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'command', seq: cid, command: full }));

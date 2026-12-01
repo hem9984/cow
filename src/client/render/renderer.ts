@@ -763,9 +763,38 @@ export class MapRenderer {
     }
   }
 
+  /** Client-side interpolation: the server owns positions, markers glide toward them. */
+  private displayPos = new Map<number, { x: number; y: number }>();
+  private lastFrame = performance.now();
+  private smoothed(a: Army, dt: number): [number, number] {
+    let p = this.displayPos.get(a.id);
+    if (!p || Math.hypot(p.x - a.x, p.y - a.y) > 60 || settings.reduceMotion) {
+      p = { x: a.x, y: a.y };
+      this.displayPos.set(a.id, p);
+    } else {
+      const k = 1 - Math.exp(-dt * 10);
+      p.x += (a.x - p.x) * k;
+      p.y += (a.y - p.y) * k;
+    }
+    return this.cam.toScreen(p.x, p.y);
+  }
+
   private drawArmies(ctx: CanvasRenderingContext2D, session: GameSession, rs: RenderState): void {
     const state = session.state;
     const cam = this.cam;
+    const now = performance.now();
+    const dt = Math.min(0.2, (now - this.lastFrame) / 1000);
+    this.lastFrame = now;
+    if (this.displayPos.size > state.armies.length * 2 + 100) {
+      const live = new Set(state.armies.map((a) => a.id));
+      for (const id of this.displayPos.keys()) if (!live.has(id)) this.displayPos.delete(id);
+    }
+    const screen = new Map<number, [number, number]>();
+    const pos = (a: Army): [number, number] => {
+      let v = screen.get(a.id);
+      if (!v) screen.set(a.id, (v = this.smoothed(a, dt)));
+      return v;
+    };
     const z = cam.zoom;
     this.badges = [];
     const blink = Math.floor(this.frame / 15) % 2 === 0;
@@ -774,7 +803,7 @@ export class MapRenderer {
     if (z < 0.55) {
       const clusters = new Map<string, Army[]>();
       for (const a of visible) {
-        const [sx, sy] = cam.toScreen(a.x, a.y);
+        const [sx, sy] = pos(a);
         if (sx < -40 || sy < -40 || sx > cam.width + 40 || sy > cam.height + 40) continue;
         const key = `${a.owner}:${Math.floor(sx / 46)}:${Math.floor(sy / 46)}`;
         let g = clusters.get(key);
@@ -786,7 +815,7 @@ export class MapRenderer {
         let y = 0;
         let units = 0;
         for (const a of g) {
-          const [sx, sy] = cam.toScreen(a.x, a.y);
+          const [sx, sy] = pos(a);
           x += sx;
           y += sy;
           units += a.units.length;
@@ -817,7 +846,7 @@ export class MapRenderer {
     }
     const groups = new Map<string, Army[]>();
     for (const a of visible) {
-      const [sx, sy] = cam.toScreen(a.x, a.y);
+      const [sx, sy] = pos(a);
       if (sx < -40 || sy < -40 || sx > cam.width + 40 || sy > cam.height + 40) continue;
       const key = Math.round(sx / 10) + ':' + Math.round(sy / 10);
       let g = groups.get(key);
@@ -828,7 +857,7 @@ export class MapRenderer {
     for (const g of groups.values()) {
       g.sort((a, b) => (a.domain === 'air' ? 1 : 0) - (b.domain === 'air' ? 1 : 0) || a.id - b.id);
       g.forEach((a, i) => {
-        const [sx0, sy0] = cam.toScreen(a.x, a.y);
+        const [sx0, sy0] = pos(a);
         const w = big ? 46 : 38;
         const hgt = big ? 20 : 16;
         const x = sx0 - w / 2;

@@ -102,7 +102,8 @@ export function applyCommand(s: GameState, n: number, cmd: Command): CommandResu
     if (seen) return { ok: seen.ok, code: seen.code, error: seen.error, duplicate: true };
   }
   let r: CommandResult;
-  if (s.over) r = fail('match_over', 'The match is over');
+  if (cmd.v !== undefined && cmd.v !== s.version) r = fail('version_mismatch', 'Your client is out of date — reload the page');
+  else if (s.over) r = fail('match_over', 'The match is over');
   else if (!s.nations[n] || !s.nations[n].alive) r = fail('eliminated', 'Your nation has been eliminated');
   else {
     try {

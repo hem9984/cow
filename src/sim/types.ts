@@ -530,7 +530,12 @@ export type Command = (
   | { type: 'chat'; to: number; coalition?: boolean; text: string }
   | { type: 'report'; against: number; reason: string }
   | { type: 'setDoctrine'; doctrine: string }
-) & { cid?: string };
+) & {
+  /** Client-generated unique id: duplicates are not re-applied. */
+  cid?: string;
+  /** Optimistic protocol/state version check (rejects stale clients after an upgrade). */
+  v?: number;
+};
 
 export type CommandType = Command['type'];
 

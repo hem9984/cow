@@ -231,7 +231,8 @@ function rulesSummary(s: GameSettings, stars: number): HTMLElement {
   if (v.timeLimitDays) items.push(`Time limit: ${v.timeLimitDays} game days (most stars wins)`);
   items.push(s.coalitions ? `Coalitions up to ${s.coalitionCap} members` : 'Free-for-all: no formal coalitions');
   items.push(`Speed: ${SPEED_NAMES[s.speed]}`);
-  const f = Object.entries(s.features).filter(([, on]) => on).map(([k]) => k);
+  const FEAT: Record<string, string> = { doctrines: 'doctrines', espionage: 'espionage', insurgency: 'insurgency', market: 'market', implicitTransports: 'landing craft' };
+  const f = Object.entries(s.features).filter(([, on]) => on).map(([k]) => FEAT[k] ?? k);
   items.push(`Features: ${f.join(', ') || 'core rules only'}`);
   return h('ul', { class: 'small rules' }, ...items.map((t) => h('li', null, t)));
 }

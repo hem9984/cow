@@ -1,7 +1,7 @@
 {
   "name": "iron-front-24",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -28,7 +28,7 @@
     "d3-delaunay": "^6.0.6",
     "ws": "^8.23.1"
   },
-  "description": "Iron Front 24 \u2014 real-time WW2-era grand strategy that plays out in 24 hours.",
+  "description": "Iron Front 24 \u2014 real-time WWII-era grand strategy for up to 100 players.",
   "engines": {
     "node": ">=20"
   }
