@@ -41,13 +41,24 @@ export function recallSpy(s: GameState, n: number, spyId: number): CommandResult
 
 export function stepEspionage(s: GameState): void {
   if (s.tick % GAME_HOUR !== 0) return;
-  // Counter-intel coverage per province.
-  const counter = new Map<number, number>();
+  // Counter-intel coverage, keyed by the defending nation and only over its own provinces.
+  const counter = new Map<string, number>();
+  const bump = (owner: number, cell: number, v: number) => {
+    if (s.provinces[cell]?.owner !== owner) return;
+    const k = owner + ':' + cell;
+    counter.set(k, (counter.get(k) ?? 0) + v);
+  };
   for (const nat of s.nations) {
+    if (!nat.alive) continue;
     for (const sp of nat.spies) {
-      if (sp.mission !== 'counter' || sp.cell < 0 || sp.arriveAt > s.tick) continue;
-      counter.set(sp.cell, (counter.get(sp.cell) ?? 0) + 2);
-      for (const nb of s.map.cells[sp.cell].neighbors) counter.set(nb, (counter.get(nb) ?? 0) + 1);
+      if (sp.mission !== 'counter' || sp.cell < 0) continue;
+      if (s.provinces[sp.cell]?.owner !== nat.id) {
+        sp.cell = -1; // province lost: agent returns home
+        continue;
+      }
+      if (sp.arriveAt > s.tick) continue;
+      bump(nat.id, sp.cell, 2);
+      for (const nb of s.map.cells[sp.cell].neighbors) bump(nat.id, nb, 1);
     }
   }
   for (const nat of s.nations) {
@@ -61,7 +72,7 @@ export function stepEspionage(s: GameState): void {
         continue;
       }
       const c = s.map.cells[sp.cell];
-      const detect = 0.02 + 0.05 * (counter.get(sp.cell) ?? 0) + 0.02 * (p.buildings.radar ?? 0) + (sp.mission === 'intel' ? 0 : 0.02);
+      const detect = 0.02 + 0.05 * (counter.get(p.owner + ':' + sp.cell) ?? 0) + 0.02 * (p.buildings.radar ?? 0) + (sp.mission === 'intel' ? 0 : 0.02);
       if (p.owner >= 0 && stateRandom(s) < detect) {
         lost.push(sp.id);
         addEvent(s, 'spy', `A ${nat.adjective} spy was captured in ${c.name}.`, [nat.id, p.owner], sp.cell);

@@ -60,13 +60,19 @@ function publicNation(n: Nation): Nation {
     spies: [],
     shortage: [],
     aggression: 0,
+    lastActive: 0,
   };
 }
 
-export function buildSnapshot(s: GameState, me: number, cache: SnapshotCache | null): Snapshot {
-  const vis = computeVision(s, me);
-  const own = new Set(me >= 0 && s.nations[me]?.alive && !s.over ? viewers(s, me) : s.nations.map((n) => n.id));
-  const spectator = me < 0 || !s.nations[me]?.alive || s.over;
+/**
+ * @param allowSpectator give non-players / eliminated nations an omniscient view. Networked games pass
+ * false while the game is running so spectating can't be used as a map hack.
+ */
+export function buildSnapshot(s: GameState, me: number, cache: SnapshotCache | null, allowSpectator = false): Snapshot {
+  const alive = me >= 0 && !!s.nations[me]?.alive;
+  const spectator = s.over || (!alive && allowSpectator);
+  const vis = computeVision(s, me, allowSpectator);
+  const own = new Set(spectator ? s.nations.map((n) => n.id) : alive ? viewers(s, me) : []);
   const full = !cache;
   const provinces: Province[] = [];
   for (const p of s.provinces) {
@@ -84,11 +90,11 @@ export function buildSnapshot(s: GameState, me: number, cache: SnapshotCache | n
   }
   const armies: Army[] = [];
   for (const a of s.armies) {
-    if (!armyVisible(s, me, a, vis, own)) continue;
+    if (!armyVisible(s, me, a, vis, own, allowSpectator)) continue;
     if (own.has(a.owner) || spectator) armies.push(a);
     else {
       const o = a.order.kind === 'patrol' || a.order.kind === 'airStrike' ? { kind: a.order.kind } : { kind: 'idle' };
-      armies.push({ ...a, path: a.path.slice(0, 1), order: o as Army['order'] });
+      armies.push({ ...a, path: a.path.slice(0, 1), order: o as Army['order'], name: undefined, base: -1, delay: 0, nextRound: 0 });
     }
   }
   const nations = s.nations.map((n) => (spectator || n.id === me ? n : publicNation(n)));
@@ -109,8 +115,9 @@ export function buildSnapshot(s: GameState, me: number, cache: SnapshotCache | n
     armies,
     nations,
     relations: s.relations,
-    rightOfWay: s.rightOfWay,
-    sharedVision: s.sharedVision,
+    // Only treaties involving this nation are disclosed.
+    rightOfWay: spectator ? s.rightOfWay : s.rightOfWay.map((row, i) => row.map((v, j) => v && (i === me || j === me))),
+    sharedVision: spectator ? s.sharedVision : s.sharedVision.map((row, i) => row.map((v, j) => v && (i === me || j === me))),
     warSince: s.warSince,
     coalitions: s.coalitions,
     proposals: s.proposals.filter((p) => spectator || p.from === me || p.to === me),

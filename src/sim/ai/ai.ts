@@ -10,6 +10,7 @@ import type { Army, BuildingType, GameState, Nation, Proposal, Resources, ResKey
 import { RES_KEYS } from '../types';
 import { armyPower, canAfford, currentDay, dist, isAllied, isAtWar, researchSlots } from '../util';
 import { warAllowed } from '../diplomacy';
+import { BASE_PRICES } from '../setup';
 
 const AI_PERIOD = 30;
 
@@ -515,6 +516,8 @@ function aiAir(ctx: Ctx): void {
       continue;
     }
     if (!ctx.enemies.length) continue;
+    // Wait for a proper squadron before sending aircraft out (avoids trickling single planes).
+    if (a.order.kind === 'idle' && a.units.length < (ctx.day >= 4 ? 3 : 2)) continue;
     const b = s.map.cells[a.base];
     const range = airRange(s, a);
     const fighters = a.units.filter((u) => u.type === 'fighter').length;
@@ -595,11 +598,17 @@ function aiNavy(ctx: Ctx): void {
 // ---------------------------------------------------------------------------
 // Diplomacy
 
-function tradeValue(s: GameState, r: Partial<Resources>): number {
+/** Conservative valuation: what we receive is valued low, what we pay is valued high. */
+function tradeValue(s: GameState, r: Partial<Resources>, receiving = false): number {
   let v = 0;
   for (const k of RES_KEYS) {
     const amt = r[k] ?? 0;
-    v += k === 'money' ? amt : amt * s.market.price[k as TradeRes];
+    if (k === 'money') v += amt;
+    else {
+      const m = s.market.price[k as TradeRes];
+      const b = BASE_PRICES[k as TradeRes];
+      v += amt * (receiving ? Math.min(m, b) : Math.max(m, b));
+    }
   }
   return v;
 }
@@ -631,8 +640,8 @@ function aiRespond(ctx: Ctx, p: Proposal): void {
       break;
     }
     case 'trade': {
-      const t = p.trade!;
-      accept = canAfford(nat.res, t.get) && tradeValue(s, t.give) >= tradeValue(s, t.get) * 1.05;
+      const t = p.trade;
+      accept = !!t && canAfford(nat.res, t.get ?? {}) && tradeValue(s, t.give ?? {}, true) >= tradeValue(s, t.get ?? {}) * 1.1;
       break;
     }
   }
@@ -690,18 +699,23 @@ export function stepAI(s: GameState): void {
     if (!nat.alive || !nat.ai) continue;
     if ((nat.id * 7) % AI_PERIOD !== slot) continue;
     power ??= nationPower(s);
-    const ctx = buildCtx(s, nat.id, power);
-    const phase = Math.floor(s.tick / AI_PERIOD) % 4;
-    aiMerge(ctx);
-    aiLand(ctx);
-    aiAir(ctx);
-    aiNavy(ctx);
-    if (phase === 0) aiResearch(ctx);
-    if (phase === 1) aiBuild(ctx);
-    if (phase === 2 || phase === 0) aiRecruit(ctx);
-    if (phase === 3) {
-      aiMarket(ctx);
-      aiDiplomacy(ctx);
+    try {
+      const ctx = buildCtx(s, nat.id, power);
+      const phase = Math.floor(s.tick / AI_PERIOD) % 4;
+      aiMerge(ctx);
+      aiLand(ctx);
+      aiAir(ctx);
+      aiNavy(ctx);
+      if (phase === 0) aiResearch(ctx);
+      if (phase === 1) aiBuild(ctx);
+      if (phase === 2 || phase === 0) aiRecruit(ctx);
+      if (phase === 3) {
+        aiMarket(ctx);
+        aiDiplomacy(ctx);
+      }
+    } catch (e) {
+      // Never let one nation's AI break the game loop.
+      if (typeof console !== 'undefined') console.error('AI error for nation', nat.id, e);
     }
   }
   void GAME_HOUR;

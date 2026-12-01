@@ -138,9 +138,20 @@ h3 { font-size: 15px; color: var(--accent); }
 .preview { width: 100%; height: 340px; border-radius: 6px; border: 1px solid var(--border); display: block; background: #1c3b57; }
 
 @media (max-width: 760px) {
+  #topbar { gap: 4px 8px; padding: 3px 6px; min-height: 0; }
+  #topbar .res { flex: 1 0 100%; flex-wrap: nowrap; gap: 8px; overflow-x: auto; scrollbar-width: none; }
+  #topbar .res::-webkit-scrollbar { display: none; }
+  #topbar .res-item { min-width: 0; font-size: 12px; }
+  #topbar .res-item .label { white-space: nowrap; font-size: 9px; }
+  #topbar .res-item .rate { display: none; }
+  #topbar .clock { font-size: 12px; }
+  #topbar .menu { margin-left: 0; gap: 3px; }
+  #topbar button.small { padding: 2px 5px; font-size: 11px; }
+  .nation-chip { display: none !important; }
+  #hint, #banner { top: 46px; font-size: 12px; max-width: 92vw; }
   #side { left: 8px; right: 8px; width: auto; top: auto; bottom: 8px; max-height: 45vh; }
   #minimap { display: none; }
-  #toasts { bottom: auto; top: 110px; }
+  #toasts { bottom: auto; top: 46px; max-width: 92vw; }
   #topbar .res-item { min-width: 44px; }
   .form-grid { grid-template-columns: 1fr; }
   .title { font-size: 32px; }

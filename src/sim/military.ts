@@ -13,6 +13,7 @@ import { findPath, moveSpeed, armyBaseSpeed } from './path';
 import { stateRandom } from './rng';
 import type { Army, DmgClass, GameState, Unit } from './types';
 import { DMG_CLASSES } from './types';
+import { armyVisible, canSeeArmy, computeVision, viewers } from './vision';
 import { addEvent, canEnterLand, clamp, dist, findArmy, isAllied, isAtWar, nationName } from './util';
 
 // ---------------------------------------------------------------------------
@@ -367,7 +368,14 @@ function stepAir(s: GameState, a: Army): void {
   } else if (o.kind === 'airStrike') {
     if (o.targetArmy !== undefined) {
       const t = findArmy(s, o.targetArmy);
-      if (!t) {
+      const b = s.map.cells[a.base];
+      // Abort if the target is gone, no longer an enemy, has fled beyond range or out of sight.
+      if (
+        !t ||
+        !isAtWar(s, a.owner, t.owner) ||
+        dist(b.x, b.y, t.x, t.y) > airRange(s, a) * 1.15 ||
+        (s.tick % 10 === 0 && !canSeeArmy(s, a.owner, t))
+      ) {
         a.order = { kind: 'returnBase' };
         return;
       }
@@ -416,9 +424,12 @@ function stepAir(s: GameState, a: Army): void {
   a.x = tx;
   a.y = ty;
   if (o.kind === 'relocate') {
-    a.base = o.cell;
-    a.cell = o.cell;
-    a.order = { kind: 'idle' };
+    const p = s.provinces[o.cell];
+    if (p && p.buildings.airfield && (p.owner === a.owner || isAllied(s, p.owner, a.owner))) {
+      a.base = o.cell;
+      a.cell = o.cell;
+      a.order = { kind: 'idle' };
+    } else rebaseAir(s, a);
   } else if (o.kind === 'returnBase' || o.kind === 'idle') {
     a.cell = a.base;
     a.order = { kind: 'idle' };
@@ -426,14 +437,29 @@ function stepAir(s: GameState, a: Army): void {
     airStrike(s, a);
     a.order = { kind: 'returnBase' };
   } else if (o.kind === 'airdrop') {
+    if (!canEnterLand(s, a.owner, o.cell)) {
+      // Drop zone no longer accessible (e.g. peace was signed): fly back to the airfield.
+      abortAirdrop(s, a);
+      return;
+    }
     a.cell = o.cell;
     a.order = { kind: 'idle' };
     a.delay = Math.round(GAME_HOUR / 2);
     a.path = [];
     tryCapture(s, a);
   } else if (o.kind === 'nuke') {
-    detonate(s, a, o.cell);
+    const p = s.provinces[o.cell];
+    if (p && isAtWar(s, a.owner, p.owner)) detonate(s, a, o.cell);
+    else a.order = { kind: 'returnBase' }; // target is no longer an enemy: abort
   }
+}
+
+export function abortAirdrop(s: GameState, a: Army): void {
+  const home = s.map.cells[a.cell];
+  a.x = home.x;
+  a.y = home.y;
+  a.order = { kind: 'idle' };
+  a.path = [];
 }
 
 function airStrike(s: GameState, a: Army): void {
@@ -615,7 +641,7 @@ function rangedFire(s: GameState, grid: Grid, engaged: Map<number, Army[]>): voi
     let target: Army | undefined;
     if (a.order.kind === 'attackArmy') {
       const t = findArmy(s, a.order.target);
-      if (t && dist(a.x, a.y, t.x, t.y) <= range && t.domain !== 'air') target = t;
+      if (t && dist(a.x, a.y, t.x, t.y) <= range && t.domain !== 'air' && isAtWar(s, a.owner, t.owner)) target = t;
     }
     if (!target) {
       if (a.path.length) continue; // moving armies don't stop to auto-fire
@@ -676,10 +702,24 @@ function heal(s: GameState): void {
 
 function updateAttackOrders(s: GameState): void {
   if (s.tick % 10 !== 0) return;
+  const visCache = new Map<number, (t: Army) => boolean>();
+  const sees = (owner: number, t: Army): boolean => {
+    let f = visCache.get(owner);
+    if (!f) {
+      if (owner < 0) f = () => true;
+      else {
+        const own = new Set(viewers(s, owner));
+        const vis = computeVision(s, owner, false);
+        f = (x: Army) => armyVisible(s, owner, x, vis, own, false);
+      }
+      visCache.set(owner, f);
+    }
+    return f(t);
+  };
   for (const a of s.armies) {
     if (a.order.kind !== 'attackArmy' || a.domain === 'air') continue;
     const t = findArmy(s, a.order.target);
-    if (!t || !isAtWar(s, a.owner, t.owner) || t.domain === 'air') {
+    if (!t || !isAtWar(s, a.owner, t.owner) || t.domain === 'air' || !sees(a.owner, t)) {
       a.order = { kind: 'idle' };
       continue;
     }

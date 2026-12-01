@@ -90,10 +90,11 @@ function armyView(a: Army): number {
 }
 
 /** Computes the set of visible cells for a nation (1 = visible). */
-export function computeVision(s: GameState, n: number): Uint8Array {
+export function computeVision(s: GameState, n: number, allowSpectator = true): Uint8Array {
   const vis = new Uint8Array(s.map.cells.length);
-  if (n < 0 || !s.nations[n]) return vis.fill(1);
-  if (!s.nations[n].alive || s.over) return vis.fill(1); // spectators see everything
+  if (s.over) return vis.fill(1);
+  // Spectators / eliminated nations: omniscient locally, nothing when filtered for the network.
+  if (n < 0 || !s.nations[n] || !s.nations[n].alive) return allowSpectator ? vis.fill(1) : vis;
   const vs = viewers(s, n);
   const set = new Set(vs);
   for (const p of s.provinces) {
@@ -118,10 +119,17 @@ export function computeVision(s: GameState, n: number): Uint8Array {
   return vis;
 }
 
-/** Whether nation `n` can see army `a` given its visible cells. */
-export function armyVisible(s: GameState, n: number, a: Army, vis: Uint8Array, own: Set<number>): boolean {
+/** Whether `n` currently has eyes on army `a` (used to validate attack orders). */
+export function canSeeArmy(s: GameState, n: number, a: Army): boolean {
+  const own = new Set(viewers(s, n));
   if (own.has(a.owner)) return true;
-  if (n < 0 || !s.nations[n]?.alive || s.over) return true;
+  return armyVisible(s, n, a, computeVision(s, n, false), own, false);
+}
+
+/** Whether nation `n` can see army `a` given its visible cells. */
+export function armyVisible(s: GameState, n: number, a: Army, vis: Uint8Array, own: Set<number>, allowSpectator = true): boolean {
+  if (own.has(a.owner) || s.over) return true;
+  if (n < 0 || !s.nations[n]?.alive) return allowSpectator;
   if (!vis[nearestCell(s, a.x, a.y)]) return false;
   const stealthy = a.units.length > 0 && a.units.every((u) => UNITS[u.type].stealth);
   if (stealthy) {

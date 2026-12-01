@@ -292,24 +292,41 @@ export function sellPrice(s: GameState, r: TradeRes): number {
   return s.market.price[r] * 0.85;
 }
 
+/** Market depth: trading this many units moves the price by a factor of e. */
+export const MARKET_DEPTH = 20000;
+const PRICE_MIN = 0.25;
+const PRICE_MAX = 5;
+
+/**
+ * Prices follow exp(net volume / depth), and every trade is charged the integral
+ * of the price curve plus a spread, so round trips always lose money regardless
+ * of how orders are split up.
+ */
+export function marketQuote(s: GameState, r: TradeRes, amount: number, buy: boolean): { total: number; newPrice: number; max: number } {
+  const p = s.market.price[r];
+  const base = BASE_PRICES[r];
+  const max = Math.max(0, Math.floor(MARKET_DEPTH * (buy ? Math.log((base * PRICE_MAX) / p) : Math.log(p / (base * PRICE_MIN)))));
+  const newPrice = p * Math.exp(((buy ? 1 : -1) * amount) / MARKET_DEPTH);
+  const integral = MARKET_DEPTH * Math.abs(newPrice - p);
+  return { total: integral * (buy ? 1.15 : 0.85), newPrice, max };
+}
+
 export function marketTrade(s: GameState, nation: number, r: TradeRes, amount: number, buy: boolean): { ok: boolean; error?: string } {
   const nat = s.nations[nation];
   amount = Math.floor(amount);
   if (!(amount > 0) || amount > 100000) return { ok: false, error: 'Invalid amount' };
+  const q = marketQuote(s, r, amount, buy);
+  if (amount > q.max) return { ok: false, error: q.max > 0 ? `The market can only absorb ${q.max} right now` : 'The market cannot absorb more right now' };
   if (buy) {
-    const cost = buyPrice(s, r) * amount;
-    if (nat.res.money < cost) return { ok: false, error: 'Not enough money' };
-    nat.res.money -= cost;
+    if (nat.res.money < q.total) return { ok: false, error: 'Not enough money' };
+    nat.res.money -= q.total;
     nat.res[r] += amount;
-    s.market.price[r] *= 1 + Math.min(0.5, amount / 20000);
   } else {
     if (nat.res[r] < amount) return { ok: false, error: 'Not enough ' + r };
     nat.res[r] -= amount;
-    nat.res.money += sellPrice(s, r) * amount;
-    s.market.price[r] *= 1 - Math.min(0.3, amount / 25000);
+    nat.res.money += q.total;
   }
-  const base = BASE_PRICES[r];
-  s.market.price[r] = clamp(s.market.price[r], base * 0.3, base * 4);
+  s.market.price[r] = q.newPrice;
   return { ok: true };
 }
 
@@ -318,7 +335,7 @@ function marketDrift(s: GameState): void {
   for (const r of Object.keys(s.market.price) as TradeRes[]) {
     const base = BASE_PRICES[r];
     const noise = (stateRandom(s) - 0.5) * 0.02 * base;
-    s.market.price[r] += (base - s.market.price[r]) * 0.05 + noise;
+    s.market.price[r] = clamp(s.market.price[r] + (base - s.market.price[r]) * 0.05 + noise, base * PRICE_MIN, base * PRICE_MAX);
   }
 }
 

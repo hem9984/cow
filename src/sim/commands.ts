@@ -2,7 +2,8 @@ import { BUILDINGS, BUILDING_TYPES, buildingCost, buildingTime } from './data/bu
 import { UNITS, UNIT_TYPES, levelDay, researchCost, upgradeCost, unitMaxHp } from './data/units';
 import { GAME_HOUR, MAX_CHAT } from './constants';
 import { canBuild, canRecruit, marketTrade, unitBuildTime, primaryBuilding } from './economy';
-import { airRange, armyRange, isAirborneLand } from './military';
+import { airRange, armyRange, isAirborneLand, rebaseAir } from './military';
+import { canSeeArmy } from './vision';
 import { findPath } from './path';
 import { makeArmy } from './setup';
 import { assignSpy, hireSpy, recallSpy } from './espionage';
@@ -17,7 +18,7 @@ const OK: CommandResult = { ok: true };
 function ownArmies(s: GameState, n: number, ids: unknown): Army[] | null {
   if (!Array.isArray(ids) || ids.length === 0 || ids.length > 200) return null;
   const out: Army[] = [];
-  for (const id of ids) {
+  for (const id of new Set(ids)) {
     const a = findArmy(s, id as number);
     if (!a || a.owner !== n) return null;
     out.push(a);
@@ -67,6 +68,7 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       if (!armies || !validCell(s, cmd.cell)) return fail('Invalid order');
       let moved = 0;
       let lastErr = 'No route to destination';
+      const cache = new Map<string, number[] | null>();
       for (const a of armies) {
         if (a.domain === 'air') {
           lastErr = 'Use patrol, attack or relocate for aircraft';
@@ -74,9 +76,11 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
         }
         if (isAirborneLand(a)) continue;
         if (a.domain === 'land' && s.map.cells[cmd.cell].land && !s.provinces[cmd.cell]) continue;
-        const path = findPath(s, a, cmd.cell);
+        const key = `${a.cell}:${a.domain}:${a.embarked}:${Math.round(a.x)}:${Math.round(a.y)}`;
+        if (!cache.has(key)) cache.set(key, findPath(s, a, cmd.cell));
+        const path = cache.get(key);
         if (!path) continue;
-        a.path = path;
+        a.path = [...path];
         a.order = path.length ? { kind: 'move' } : { kind: 'idle' };
         moved++;
       }
@@ -85,9 +89,11 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
     case 'attackArmy': {
       const armies = ownArmies(s, n, cmd.armies);
       const t = findArmy(s, cmd.target);
-      if (!armies || !t) return fail('Invalid target');
+      // Same error whether the target is missing or hidden, so ids can't be probed.
+      if (!armies || !t || !canSeeArmy(s, n, t)) return fail('Target not visible');
       if (!isAtWar(s, n, t.owner)) return fail('You are not at war with them');
       let ok = 0;
+      const pcache = new Map<string, number[] | null>();
       for (const a of armies) {
         if (a.domain === 'air') {
           const r = strike(s, a, t.id, undefined);
@@ -102,9 +108,11 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
           ok++;
           continue;
         }
-        const path = findPath(s, a, t.cell);
+        const key = `${a.cell}:${a.domain}:${a.embarked}`;
+        if (!pcache.has(key)) pcache.set(key, findPath(s, a, t.cell));
+        const path = pcache.get(key);
         if (!path) continue;
-        a.path = path;
+        a.path = [...path];
         a.order = { kind: 'attackArmy', target: t.id };
         ok++;
       }
@@ -119,8 +127,17 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
           continue;
         }
         if (isAirborneLand(a)) continue;
-        a.path = [];
-        a.order = { kind: 'idle' };
+        // Finish the step to the nearest cell centre so the army isn't left on the road.
+        const here = s.map.cells[a.cell];
+        if (a.path.length && (Math.abs(a.x - here.x) > 0.5 || Math.abs(a.y - here.y) > 0.5)) {
+          const next = s.map.cells[a.path[0]];
+          const back = dist(a.x, a.y, here.x, here.y) <= dist(a.x, a.y, next.x, next.y);
+          a.path = back ? [a.cell] : [a.path[0]];
+          a.order = { kind: 'move' };
+        } else {
+          a.path = [];
+          a.order = { kind: 'idle' };
+        }
       }
       return OK;
     }
@@ -266,7 +283,7 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       if (!a.units.every((u) => u.type === 'paratrooper')) return fail('Only pure paratrooper armies can air-drop');
       if (!validCell(s, cmd.cell) || !s.provinces[cmd.cell]) return fail('Invalid drop zone');
       const p = s.provinces[a.cell];
-      if (!p || p.owner !== n || !p.buildings.airfield || a.path.length || a.embarked) return fail('Paratroopers must be idle at one of your airfields');
+      if (!p || p.owner !== n || !p.buildings.airfield || a.path.length || a.embarked || a.inCombat || a.delay > 0) return fail('Paratroopers must be idle at one of your airfields');
       const c = s.map.cells[cmd.cell];
       if (dist(a.x, a.y, c.x, c.y) > UNITS.paratrooper.airRange) return fail('Out of range');
       if (!canEnterLandProv(s, n, cmd.cell)) return fail('Cannot enter that province');
@@ -317,8 +334,10 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       if (!validCell(s, cmd.cell) || !BUILDING_TYPES.includes(cmd.building)) return fail('Invalid building');
       const p = s.provinces[cmd.cell];
       if (!p || p.owner !== n || !p.buildings[cmd.building]) return fail('Nothing to demolish');
+      if (p.construction?.building === cmd.building) return fail('That building is being upgraded');
       p.buildings[cmd.building]! -= 1;
       if (!p.buildings[cmd.building]) delete p.buildings[cmd.building];
+      if (cmd.building === 'airfield' && !p.buildings.airfield) for (const a of s.armies) if (a.domain === 'air' && a.base === cmd.cell && a.owner === n) rebaseAir(s, a);
       return OK;
     }
     case 'recruit': {
@@ -345,6 +364,7 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       if (!validCell(s, cmd.cell)) return fail('Invalid province');
       const p = s.provinces[cmd.cell];
       if (!p || p.owner !== n) return fail('Not your province');
+      if (!Number.isInteger(cmd.index)) return fail('Nothing to cancel');
       const item = p.queue[cmd.index];
       if (!item) return fail('Nothing to cancel');
       p.queue.splice(cmd.index, 1);
@@ -365,6 +385,7 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       return OK;
     }
     case 'cancelResearch': {
+      if (!Number.isInteger(cmd.index)) return fail('Nothing to cancel');
       const j = nat.research[cmd.index];
       if (!j) return fail('Nothing to cancel');
       nat.research.splice(cmd.index, 1);
@@ -442,7 +463,8 @@ function strike(s: GameState, a: Army, targetArmy: number | undefined, targetCel
   let ty: number;
   if (targetArmy !== undefined) {
     const t = findArmy(s, targetArmy);
-    if (!t || !isAtWar(s, a.owner, t.owner)) return fail('Invalid target');
+    if (!t || !canSeeArmy(s, a.owner, t)) return fail('Target not visible');
+    if (!isAtWar(s, a.owner, t.owner)) return fail('You are not at war with them');
     tx = t.x;
     ty = t.y;
   } else if (targetCell !== undefined && validCell(s, targetCell)) {

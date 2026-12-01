@@ -1,6 +1,7 @@
 import { GAME_HOUR, PEACE_TRUCE_HOURS, PROPOSAL_TTL } from './constants';
 import type { CommandResult, GameState, Proposal, ProposalKind, Resources, TradeOffer } from './types';
 import { RES_KEYS } from './types';
+import { abortAirdrop } from './military';
 import { addEvent, canAfford, dist, isAllied, isAtWar, newId } from './util';
 
 export const MAX_COALITION = 4;
@@ -31,6 +32,13 @@ export function declareWar(s: GameState, a: number, b: number): CommandResult {
 export function makePeace(s: GameState, a: number, b: number): void {
   s.relations[a][b] = s.relations[b][a] = 'peace';
   s.warSince[a][b] = s.warSince[b][a] = s.tick;
+  // Cancel air-drops heading into the other side's territory.
+  for (const army of s.armies) {
+    if (army.order.kind === 'airdrop' && (army.owner === a || army.owner === b)) {
+      const tgt = s.provinces[army.order.cell];
+      if (tgt && (tgt.owner === a || tgt.owner === b) && tgt.owner !== army.owner) abortAirdrop(s, army);
+    }
+  }
   // Expel armies standing in the other side's territory.
   for (const army of s.armies) {
     if (army.domain !== 'land' || (army.owner !== a && army.owner !== b)) continue;
@@ -66,18 +74,27 @@ export function makePeace(s: GameState, a: number, b: number): void {
   addEvent(s, 'peace', `${s.nations[a].name} and ${s.nations[b].name} have signed a peace treaty.`);
 }
 
-function validTrade(t: TradeOffer | undefined): boolean {
-  if (!t) return false;
+const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
+
+/** Validates and normalises a trade offer; returns null when invalid. */
+function normaliseTrade(t: unknown): TradeOffer | null {
+  if (!isPlainObject(t)) return null;
+  const out: TradeOffer = { give: {}, get: {} };
   let any = false;
-  for (const side of [t.give, t.get]) {
-    for (const k of Object.keys(side ?? {})) {
-      if (!RES_KEYS.includes(k as keyof Resources)) return false;
-      const v = (side as Record<string, number>)[k];
-      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1e6) return false;
-      if (v > 0) any = true;
+  for (const side of ['give', 'get'] as const) {
+    const src = t[side] ?? {};
+    if (!isPlainObject(src)) return null;
+    for (const k of Object.keys(src)) {
+      if (!RES_KEYS.includes(k as keyof Resources)) return null;
+      const v = src[k];
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1e6) return null;
+      if (v > 0) {
+        out[side][k as keyof Resources] = Math.floor(v);
+        any = true;
+      }
     }
   }
-  return any;
+  return any ? out : null;
 }
 
 export function propose(s: GameState, from: number, to: number, kind: ProposalKind, trade?: TradeOffer): CommandResult {
@@ -105,11 +122,14 @@ export function propose(s: GameState, from: number, to: number, kind: ProposalKi
       if (co && co.members.length >= MAX_COALITION) return { ok: false, error: 'Coalition is full' };
       break;
     }
-    case 'trade':
+    case 'trade': {
       if (war) return { ok: false, error: 'At war' };
-      if (!validTrade(trade)) return { ok: false, error: 'Invalid trade' };
-      if (!canAfford(s.nations[from].res, trade!.give)) return { ok: false, error: 'You cannot afford that offer' };
+      const t = normaliseTrade(trade);
+      if (!t) return { ok: false, error: 'Invalid trade' };
+      if (!canAfford(s.nations[from].res, t.give)) return { ok: false, error: 'You cannot afford that offer' };
+      trade = t;
       break;
+    }
     default:
       return { ok: false, error: 'Unknown proposal' };
   }
