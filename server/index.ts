@@ -3,7 +3,7 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
-import { extname, join, normalize, resolve } from 'node:path';
+import { extname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { GameStore, type Room } from './rooms';
 import { log } from './log';
@@ -62,10 +62,18 @@ async function readBody(req: IncomingMessage, limit = 4096): Promise<unknown> {
   });
 }
 
+const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+function clientIp(req: IncomingMessage): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (TRUST_PROXY && typeof fwd === 'string' && fwd) return fwd.split(',')[0].trim();
+  return req.socket.remoteAddress ?? '?';
+}
+
 // Simple per-IP token bucket for game creation.
 const createLimits = new Map<string, { count: number; reset: number }>();
 function allowCreate(ip: string): boolean {
   const now = Date.now();
+  if (createLimits.size > 10000) for (const [k, v] of createLimits) if (v.reset < now) createLimits.delete(k);
   const e = createLimits.get(ip);
   if (!e || e.reset < now) {
     createLimits.set(ip, { count: 1, reset: now + 3600_000 });
@@ -77,10 +85,21 @@ function allowCreate(ip: string): boolean {
 
 async function serveStatic(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://x');
-  let p = decodeURIComponent(url.pathname);
+  let p: string;
+  try {
+    p = decodeURIComponent(url.pathname);
+  } catch {
+    res.writeHead(400).end();
+    return;
+  }
+  if (p.includes('\0') || p.split(/[\\/]/).includes('..')) {
+    res.writeHead(403).end();
+    return;
+  }
   if (p.endsWith('/')) p += 'index.html';
   const file = normalize(join(STATIC_DIR, p));
-  if (!file.startsWith(STATIC_DIR)) {
+  const rel = relative(STATIC_DIR, file);
+  if (rel.startsWith('..') || isAbsolute(rel)) {
     res.writeHead(403).end();
     return;
   }
@@ -118,10 +137,15 @@ const server = createServer(async (req, res) => {
     if (path === '/healthz') return send(res, 200, { ok: true, games: store.rooms.size });
     if (path === '/api/games' && req.method === 'GET') return send(res, 200, store.list());
     if (path === '/api/games' && req.method === 'POST') {
-      const ip = req.socket.remoteAddress ?? '?';
-      if (!allowCreate(ip)) return send(res, 429, { error: 'Too many games created, try again later' });
-      const body = (await readBody(req)) as Record<string, unknown>;
-      const r = store.create(body);
+      if (!allowCreate(clientIp(req))) return send(res, 429, { error: 'Too many games created, try again later' });
+      let body: unknown;
+      try {
+        body = await readBody(req);
+      } catch (e) {
+        return send(res, 400, { error: (e as Error).message });
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) return send(res, 400, { error: 'Invalid request' });
+      const r = store.create(body as Record<string, unknown>);
       if ('error' in r) return send(res, 400, r);
       return send(res, 201, r);
     }
@@ -155,7 +179,7 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 function onConnection(ws: WebSocket, req: IncomingMessage): void {
-  const ip = req.socket.remoteAddress ?? '?';
+  const ip = clientIp(req);
   let room: Room | null = null;
   let clientId = -1;
   let tokens = 30;
@@ -217,7 +241,10 @@ await store.loadAll();
 store.start();
 server.listen(PORT, () => log('info', `Iron Front 24 server listening on :${PORT}`, { static: STATIC_DIR, data: DATA_DIR }));
 
+let shuttingDown = false;
 async function shutdown(sig: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
   log('info', `received ${sig}, saving games`);
   try {
     await store.saveAll();
@@ -225,5 +252,10 @@ async function shutdown(sig: string): Promise<void> {
     process.exit(0);
   }
 }
+process.on('uncaughtException', (e) => {
+  log('error', 'uncaught exception', { error: String(e?.stack ?? e) });
+  void shutdown('uncaughtException');
+});
+process.on('unhandledRejection', (e) => log('error', 'unhandled rejection', { error: String(e) }));
 process.on('SIGINT', () => void shutdown('SIGINT'));
 process.on('SIGTERM', () => void shutdown('SIGTERM'));

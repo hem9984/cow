@@ -240,7 +240,7 @@ export class MapRenderer {
     // Range circles for selected armies.
     for (const id of rs.selectedArmies) {
       const a = state.armies.find((x) => x.id === id);
-      if (!a || a.owner !== session.me) continue;
+      if (!a || session.me < 0 || a.owner !== session.me) continue;
       ctx.setLineDash([6 / z, 4 / z]);
       ctx.lineWidth = 1.2 / z;
       if (a.domain === 'air') {
@@ -264,7 +264,7 @@ export class MapRenderer {
 
     // Paths of own armies.
     for (const a of state.armies) {
-      if (a.owner !== session.me) continue;
+      if (session.me < 0 || a.owner !== session.me) continue;
       const sel = rs.selectedArmies.has(a.id);
       ctx.lineWidth = (sel ? 2 : 1.2) / z;
       if (a.domain === 'air' || a.order.kind === 'airdrop') {
@@ -396,9 +396,9 @@ export class MapRenderer {
         const hgt = 16;
         const x = sx - w / 2;
         const y = sy - hgt / 2;
-        const own = a.owner === session.me;
+        const own = session.me >= 0 && a.owner === session.me;
         const nationColor = a.owner >= 0 ? state.nations[a.owner].color : '#555';
-        const hostile = a.owner < 0 || isAtWar(state, session.me, a.owner);
+        const hostile = session.me >= 0 && (a.owner < 0 || isAtWar(state, session.me, a.owner));
         ctx.fillStyle = nationColor;
         roundRect(ctx, x, y, w, hgt, 3);
         ctx.fill();

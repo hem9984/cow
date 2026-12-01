@@ -87,6 +87,15 @@ export class GameApp implements UICtx {
     session.onUpdate = () => this.onUpdate();
     session.onStatus = (st) => (this.banner.textContent = st);
     this.bindInput();
+    window.addEventListener('blur', this.onBlur);
+    window.addEventListener('pointerup', this.onPointerUp);
+    for (const el of [this.side, this.modalRoot]) {
+      el.addEventListener('pointerdown', (e) => {
+        this.pointerIn = el === this.modalRoot ? (this.modal?.body ?? null) : el;
+        this.pointerAt = performance.now();
+        void e;
+      });
+    }
     mm.addEventListener('pointerdown', (e) => this.minimapClick(e));
     this.loop();
     this.renderTopbar();
@@ -95,7 +104,10 @@ export class GameApp implements UICtx {
   }
 
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
+    window.removeEventListener('blur', this.onBlur);
+    window.removeEventListener('pointerup', this.onPointerUp);
     cancelAnimationFrame(this.raf);
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('keydown', this.onKeyDown);
@@ -155,10 +167,15 @@ export class GameApp implements UICtx {
   }
 
   refresh(): void {
+    // An explicit refresh follows a completed action, so rebuild even with ticked boxes.
+    this.pointerIn = null;
+    this.forceSide = true;
     this.lastPanelRender = 0;
     this.lastTopbar = 0;
     if (this.modal) this.renderModal();
   }
+
+  private forceSide = false;
 
   openWindow(name: string, arg?: unknown): void {
     const titles: Record<string, string> = {
@@ -194,11 +211,11 @@ export class GameApp implements UICtx {
   private renderModal(): void {
     if (!this.modal) return;
     const { name, arg, body } = this.modal;
-    if (hasFocusWithin(body)) return;
+    if (this.busy(body)) return;
     const scroll = body.scrollTop;
     clear(body);
     const me = this.session.state.nations[this.session.me];
-    if (!me && name !== 'help' && name !== 'ranking' && name !== 'news' && name !== 'menu') return;
+    if (!me && !['help', 'ranking', 'news', 'menu', 'gameover'].includes(name)) return;
     switch (name) {
       case 'research':
         body.append(researchWindow(this));
@@ -390,8 +407,26 @@ export class GameApp implements UICtx {
     );
   }
 
+  /** Avoid rebuilding a panel while the user is mid-click or has ticked boxes in it. */
+  private busy(el: HTMLElement): boolean {
+    if (hasFocusWithin(el)) return true;
+    if (this.pointerIn === el && performance.now() - this.pointerAt < 1500) return true;
+    return !!el.querySelector('input[type=checkbox]:checked');
+  }
+
+  private pointerIn: HTMLElement | null = null;
+  private pointerAt = 0;
+  private onPointerUp = () => {
+    // let the click event fire before allowing re-render
+    setTimeout(() => (this.pointerIn = null), 0);
+  };
+  private onBlur = () => this.keys.clear();
+
   private renderSide(): void {
-    if (hasFocusWithin(this.side)) return;
+    if (this.forceSide) {
+      this.forceSide = false;
+      if (hasFocusWithin(this.side)) return;
+    } else if (this.busy(this.side)) return;
     const scroll = this.side.scrollTop;
     clear(this.side);
     if (!this.session.state.nations[this.session.me] && !this.selectedArmies.size && this.selectedCell < 0) return;
@@ -576,7 +611,7 @@ export class GameApp implements UICtx {
       return;
     }
     if (right) {
-      const own = [...this.selectedArmies].filter((id) => s.armies.find((a) => a.id === id)?.owner === this.session.me);
+      const own = [...this.selectedArmies].filter((id) => s.armies.find((a) => a.id === id)?.owner === this.session.me && this.session.me >= 0);
       if (own.length) void this.executeTarget({ kind: 'auto', armies: own }, army, cell, wx, wy);
       return;
     }

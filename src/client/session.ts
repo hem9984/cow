@@ -185,7 +185,7 @@ export class RemoteSession implements GameSession {
     private ws: WebSocket,
     public state: GameState,
     public me: number,
-    private reconnect: () => Promise<WebSocket>,
+    private reconnect: () => Promise<{ ws: WebSocket; snapshot: Snapshot }>,
   ) {
     this.visible = new Uint8Array(state.map.cells.length);
     this.attach(ws);
@@ -195,23 +195,43 @@ export class RemoteSession implements GameSession {
     this.ws = ws;
     ws.onmessage = (ev) => this.handle(ev.data);
     ws.onclose = () => {
-      if (this.closed) return;
+      if (this.closed || ws !== this.ws) return;
       this.onStatus?.('Connection lost — reconnecting…');
       for (const r of this.pending.values()) r({ ok: false, error: 'Disconnected' });
       this.pending.clear();
-      const delay = Math.min(15000, 1000 * 2 ** this.retry++);
-      window.setTimeout(() => {
-        if (this.closed) return;
-        this.reconnect().then(
-          (nws) => {
-            this.retry = 0;
-            this.onStatus?.('');
-            this.attach(nws);
-          },
-          () => ws.onclose?.(new CloseEvent('close')),
-        );
-      }, delay);
+      this.scheduleReconnect();
     };
+  }
+
+  private scheduleReconnect(): void {
+    const delay = Math.min(15000, 1000 * 2 ** this.retry++);
+    window.setTimeout(() => {
+      if (this.closed) return;
+      this.reconnect().then(
+        ({ ws: nws, snapshot }) => {
+          if (this.closed) {
+            nws.close();
+            return;
+          }
+          this.retry = 0;
+          this.onStatus?.('');
+          // The server starts a fresh delta cache on join, so apply its full snapshot.
+          this.visible = applySnapshot(this.state, { ...snapshot, full: true });
+          this.attach(nws);
+          this.onUpdate?.();
+        },
+        (e: Error) => {
+          if (this.closed) return;
+          const msg = e?.message ?? '';
+          if (/not found|Unknown player/i.test(msg)) {
+            this.onStatus?.(`Disconnected: ${msg}. Return to the menu.`);
+            return;
+          }
+          this.onStatus?.('Connection lost — reconnecting…');
+          this.scheduleReconnect();
+        },
+      );
+    }, delay);
   }
 
   applyInitial(snap: Snapshot): void {

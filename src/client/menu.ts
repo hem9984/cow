@@ -14,6 +14,7 @@ const TOKENS_KEY = 'ironfront24.tokens';
 
 let screen: HTMLElement | null = null;
 let app: GameApp | null = null;
+let connecting = false;
 
 function show(el: HTMLElement): void {
   screen?.remove();
@@ -27,6 +28,7 @@ function header(): HTMLElement {
 
 export function mainMenu(): void {
   app = null;
+  connecting = false;
   const meta = loadSaveMeta();
   show(
     h(
@@ -74,6 +76,7 @@ function continueGame(): void {
 }
 
 function startApp(session: LocalSession | RemoteSession): void {
+  app?.dispose();
   screen?.remove();
   screen = null;
   app = new GameApp(session, () => mainMenu());
@@ -515,20 +518,27 @@ export function stateFromSnapshot(map: MapData, snap: Snapshot): GameState {
 }
 
 async function connect(hello: Record<string, unknown>): Promise<void> {
+  if (connecting) return;
+  connecting = true;
   let res: { ws: WebSocket; msg: ServerHello };
   try {
     res = await openSocket(hello);
   } catch (e) {
+    connecting = false;
     alert((e as Error).message);
     return lobbyScreen();
   }
+  connecting = false;
   const { ws, msg } = res;
   if (msg.token) {
     saveToken(msg.gameId, { token: msg.token, nation: msg.nation, name: msg.snapshot.nations[msg.nation]?.name ?? '', gameName: msg.snapshot.settings.name });
   }
   const state = stateFromSnapshot(msg.map, msg.snapshot);
   const rejoin = msg.token ? { type: 'rejoin', gameId: msg.gameId, token: msg.token } : { type: 'spectate', gameId: msg.gameId };
-  const session = new RemoteSession(ws, state, msg.nation, async () => (await openSocket(rejoin)).ws);
+  const session = new RemoteSession(ws, state, msg.nation, async () => {
+    const r = await openSocket(rejoin);
+    return { ws: r.ws, snapshot: r.msg.snapshot };
+  });
   session.applyInitial(msg.snapshot);
   startApp(session);
 }

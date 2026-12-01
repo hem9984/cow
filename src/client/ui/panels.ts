@@ -11,8 +11,9 @@ import { fmt, h } from '../dom';
 import { costEl, durationText, progressBar, RES_ICON, swatch, type UICtx } from './common';
 
 function relationTag(s: GameState, me: number, other: number): HTMLElement {
-  if (other === me) return h('span', { class: 'tag ally' }, 'You');
   if (other < 0) return h('span', { class: 'tag war' }, 'Insurgents');
+  if (me < 0) return h('span', { class: 'tag' }, s.nations[other]?.alive ? 'Active' : 'Eliminated');
+  if (other === me) return h('span', { class: 'tag ally' }, 'You');
   if (isAllied(s, me, other)) return h('span', { class: 'tag ally' }, 'Coalition');
   if (isAtWar(s, me, other)) return h('span', { class: 'tag war' }, 'War');
   return h('span', { class: 'tag peace' }, 'Peace');
@@ -27,7 +28,7 @@ export function provincePanel(ui: UICtx, cell: number): HTMLElement {
   const me = session.me;
   const c = s.map.cells[cell];
   if (!c.land) {
-    const own = s.armies.filter((a) => a.owner === me && dist(a.x, a.y, c.x, c.y) < 20);
+    const own = s.armies.filter((a) => me >= 0 && a.owner === me && dist(a.x, a.y, c.x, c.y) < 20);
     return h(
       'div',
       null,
@@ -38,7 +39,7 @@ export function provincePanel(ui: UICtx, cell: number): HTMLElement {
   }
   const p = s.provinces[cell]!;
   const nat = p.owner >= 0 ? s.nations[p.owner] : null;
-  const mine = p.owner === me;
+  const mine = me >= 0 && p.owner === me;
   const visible = !!session.visible[cell];
   const isCap = nat?.capital === cell;
   const el = h(
@@ -196,7 +197,7 @@ export function provincePanel(ui: UICtx, cell: number): HTMLElement {
   if (here.length || air.length) el.append(armyList(ui, [...here, ...air], 'Forces here'));
 
   // Quick actions for foreign provinces
-  if (!mine && p.owner >= 0 && p.owner !== me) {
+  if (!mine && me >= 0 && s.nations[me]?.alive && p.owner >= 0 && p.owner !== me) {
     el.append(
       h(
         'div',
@@ -280,7 +281,7 @@ export function armyPanel(ui: UICtx, ids: number[]): HTMLElement {
   if (!armies.length) return h('div', { class: 'muted' }, 'Army destroyed.');
   if (armies.length > 1) return multiPanel(ui, armies);
   const a = armies[0];
-  const own = a.owner === me;
+  const own = me >= 0 && a.owner === me;
   const nat = a.owner >= 0 ? s.nations[a.owner] : null;
   const hp = a.units.reduce((t, u) => t + u.hp, 0);
   const max = a.units.reduce((t, u) => t + unitMaxHp(u.type, u.level), 0);
@@ -328,7 +329,7 @@ export function armyPanel(ui: UICtx, ids: number[]): HTMLElement {
   el.append(sec);
 
   if (!own) {
-    if (isAtWar(s, me, a.owner)) {
+    if (me >= 0 && isAtWar(s, me, a.owner)) {
       el.append(h('div', { class: 'section small muted' }, 'Select your units and right-click this army (or use "Attack") to engage it.'));
     }
     return el;
@@ -440,7 +441,7 @@ export function armyPanel(ui: UICtx, ids: number[]): HTMLElement {
 function multiPanel(ui: UICtx, armies: Army[]): HTMLElement {
   const s = ui.session.state;
   const me = ui.session.me;
-  const own = armies.filter((a) => a.owner === me);
+  const own = armies.filter((a) => me >= 0 && a.owner === me);
   const units = armies.reduce((t, a) => t + a.units.length, 0);
   const el = h('div', null, h('h3', null, `${armies.length} armies selected`), h('div', { class: 'small muted' }, `${units} units in total. Right-click to move or attack together.`));
   const list = h('div', { class: 'section' });

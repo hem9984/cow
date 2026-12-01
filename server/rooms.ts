@@ -220,6 +220,10 @@ export class GameStore {
   async loadAll(): Promise<void> {
     await mkdir(this.dir, { recursive: true });
     for (const f of await readdir(this.dir)) {
+      if (f.endsWith('.tmp')) {
+        await unlink(join(this.dir, f)).catch(() => {});
+        continue;
+      }
       if (!f.endsWith('.json')) continue;
       try {
         const room = Room.deserialize(await readFile(join(this.dir, f), 'utf8'));
@@ -231,15 +235,30 @@ export class GameStore {
     log('info', 'games loaded', { count: this.rooms.size });
   }
 
+  private saving: Promise<void> = Promise.resolve();
+
   async save(room: Room): Promise<void> {
     const file = join(this.dir, `${room.id}.json`);
-    const tmp = file + '.tmp';
-    await writeFile(tmp, room.serialize());
-    await rename(tmp, file);
-    room.dirty = false;
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    const data = room.serialize();
+    room.dirty = false; // changes made during the write mark it dirty again
+    try {
+      await writeFile(tmp, data);
+      await rename(tmp, file);
+    } catch (e) {
+      room.dirty = true;
+      await unlink(tmp).catch(() => {});
+      throw e;
+    }
   }
 
-  async saveAll(): Promise<void> {
+  /** Saves are serialized so periodic and shutdown saves never interleave. */
+  saveAll(): Promise<void> {
+    this.saving = this.saving.then(() => this.saveAllNow());
+    return this.saving;
+  }
+
+  private async saveAllNow(): Promise<void> {
     for (const r of this.rooms.values()) {
       if (!r.dirty) continue;
       try {

@@ -424,7 +424,8 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
     case 'spyRecall':
       return recallSpy(s, n, cmd.spy);
     case 'chat': {
-      const text = String(cmd.text ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 300);
+      if (typeof cmd.text !== 'string') return fail('Empty message');
+      const text = cmd.text.replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 300);
       if (!text) return fail('Empty message');
       const to = Number.isInteger(cmd.to) && s.nations[cmd.to] ? cmd.to : -1;
       s.chat.push({ id: newId(s), tick: s.tick, from: n, to, text });
