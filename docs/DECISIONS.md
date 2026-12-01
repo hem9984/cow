@@ -40,7 +40,7 @@ this is what was implemented and why.
   commandos) **replaces** the generic multiplier, so they never stack.
 
 ## Units, buildings, research
-- 49 units (every row of spec 04–06). Levels 1–5 (+12% HP and damage per level, +3% speed, +8% cost); support,
+- 56 units (every row of spec 04–06 plus the flame tank and six Secret Lab weapons). Levels 1–5 (+12% HP and damage per level, +3% speed, +8% cost); support,
   scout and transport units stop at level 3.
 - Production needs the facility at the required level: barracks (infantry), tank factory (armour), ordnance
   factory (artillery/support), aircraft factory **plus an airfield** (aircraft), shipyard (ships). Militia
@@ -53,7 +53,7 @@ this is what was implemented and why.
 - Research is a DAG of unit-level nodes plus industry nodes (output, construction, logistics, field medicine),
   validated for cycles in tests. Researching unlocks production of that level; existing units upgrade at a
   friendly facility (2 game hours, HP percentage preserved, not possible in combat).
-- **Nuclear missiles were removed** (not WWII-era and not in the spec).
+- Nuclear missiles were removed in 2.0 and reintroduced in 2.1 as Secret Lab weapons behind the `secretWeapons` flag.
 
 ## Air and naval
 - Air state machine: grounded → takingOff (20 ticks) → outbound → mission/patrol → returning → refueling
@@ -109,3 +109,36 @@ this is what was implemented and why.
 | AAEngaged         | `aa` event + `flak` effect                            |
 | CoalitionChanged  | `coalition` events                                    |
 | VictoryDeclared   | `victory` event, `winner`                             |
+
+## Map model (v2.1)
+- Province seeds use variable-density Poisson-disc sampling with one half-strength relaxation pass, so provinces
+  differ in size and in their number of borders (typically 3–8). Borders touching land are drawn as
+  deterministic midpoint-displacement polylines seeded by the edge's endpoints, so both neighbours share exactly
+  the same wiggly line; open-sea borders stay straight to keep map data small.
+- Units move only along a **road / sea-lane network** (`Cell.links`): a spanning tree per landmass and water
+  body (so everything stays reachable) plus ~40% of the remaining land adjacencies (30% at sea), ports for every
+  coastal province and straits. Provinces therefore have 1–7 roads. About a third of roads are straight; the rest
+  are drawn as curves and units are displayed along those curves (simulation positions stay on the chord).
+- **Earth geography**: Natural Earth 1:110m land polygons (public domain, via `world-atlas`), equirectangular
+  between 58°S and 83°N; Antarctica and the dateline wrap are not modelled. Province density adapts so each
+  nation gets ~24 provinces. Continents are assigned from geographic regions; random maps name their large
+  landmasses. Nations remain procedurally generated on the real map.
+
+## Genre mechanics added in v2.1
+- Terrain stealth: militia (forest, hills, mountains, urban, jungle), commandos (any land), paratroopers (forest,
+  jungle) and anti-tank guns (forest, hills, urban, jungle) are invisible to enemies unless a scout
+  (motorised infantry, armoured cars, recon units/tanks/aircraft, fighters) has them within its detection radius,
+  or any land unit is within 14 units.
+- Commandos, flame tanks and nuclear weapons ignore terrain and fortification protection.
+- Secret Lab (major cities, level hidden from other nations) produces rocket fighters, railroad guns, flying
+  bombs, rockets, nuclear bombers and nuclear rockets (feature flag `secretWeapons`, on by default; nuclear
+  weapons return because the request asked for genre parity — disable the flag for strict WWII-conventional play).
+  Missiles need no airfield, cannot be aborted, and their warheads damage every unit in the radius, friend or foe,
+  ignoring protection. Rockets cannot be intercepted; flying bombs and nuclear bombers can.
+- Grounded aircraft ordered to a land province travel as ground transports (no combat, road speed 20) and become
+  an air wing again at a friendly working airfield with free capacity.
+- Level-3 fortifications or bunkers hide the composition of the army in the province centre (only the unit count
+  is sent) unless a scout is near.
+- Capturing a capital seizes 25% of the owner's money.
+- Paratroopers take off from an airfield themselves; transport aircraft at the same field extend their range.
+- Stat values, names and art remain original; only the genre mechanics are shared.

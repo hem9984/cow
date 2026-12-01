@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.0 — Map and mechanics
+- Irregular, wiggly provinces of varying size and border count; a sparse road / sea-lane network with curved
+  roads that units follow.
+- Earth geography (real continents from Natural Earth) with Earth scenarios and a Continents map layer.
+- New units: flame tank, railroad gun, rocket fighter, flying bomb, rocket, nuclear bomber, nuclear rocket;
+  new Secret Lab building.
+- Terrain stealth and scouts, defence-ignoring units, missiles and nuclear warheads, aircraft travelling
+  overland, composition hidden by level-3 fortifications, capital treasury loot, self-flying paratroopers.
+
 ## 2.0.0 — Specification v2.0
 
 ### Gameplay
@@ -19,7 +28,7 @@
   coalitions of up to 10 with invitations, kick, leadership transfer, dissolve and coalition chat.
 - Fog of war with unknown / explored / visible states and last-known enemy markers.
 - AI plays under the same rules and visibility as humans.
-- Nuclear missiles removed.
+- Nuclear missiles removed (reintroduced as Secret Lab weapons in 2.1).
 
 ### Interface
 - Command-centre layout: top bar (resources with net income, clock, stars, alerts), left rail, right detail

@@ -35,6 +35,7 @@ export function zeroTable(): Record<TargetClass, number> {
 
 /** Class a unit counts as inside this army (embarked land units count as surface targets). */
 export function unitClass(a: Army, u: Unit): TargetClass {
+  if (a.packed) return 'soft'; // aircraft on the road
   if (a.embarked && a.domain === 'land') return 'surface';
   if (a.domain === 'land' && a.order.kind === 'airdrop' && a.delay <= 0) return 'air';
   return UNITS[u.type].cls;
@@ -74,6 +75,7 @@ export interface DamageOptions {
 
 /** Compute the damage intent of `src` against `tgt` from the current (snapshot) state. */
 export function computeIntent(s: GameState, src: Army, tgt: Army, mode: Mode, opt: DamageOptions = {}): DamageIntent | null {
+  if (src.packed) return null; // packed aircraft cannot fight
   const hpByClass = classHp(tgt);
   const valid = TARGET_CLASSES.filter((c) => hpByClass[c] > 0 && (!opt.allowed || opt.allowed(c)));
   if (!valid.length) return null;
@@ -99,7 +101,8 @@ export function computeIntent(s: GameState, src: Army, tgt: Army, mode: Mode, op
     if (unready(s, src, u)) m *= 1 - READINESS_PENALTY;
     if (landed && !d.amphibious && d.domain === 'land') m *= LANDING_PENALTY;
     if (src.embarked && d.domain === 'land') m *= 0.15; // troops at sea barely fight back
-    const fortFactor = (1 - (d.ignoresFort ?? 0)) * (engineers ? 0.5 : 1);
+    // -1 marks units that ignore terrain and fortification protection entirely.
+    const fortFactor = d.ignoresDefense ? -1 : (1 - (d.ignoresFort ?? 0)) * (engineers ? 0.5 : 1);
     let row = buckets.get(fortFactor);
     if (!row) buckets.set(fortFactor, (row = zeroTable()));
     for (const c of valid) {
@@ -167,7 +170,7 @@ export function applyIntents(s: GameState, intents: DamageIntent[]): void {
       let d = 0;
       for (const [fortFactor, row] of it.buckets) {
         if (!row[cls]) continue;
-        const prot = clamp(sn.prot[i] + sn.fort * fortFactor, 0, PROTECTION_CAP);
+        const prot = fortFactor < 0 ? clamp(UNITS[u.type].protection, 0, PROTECTION_CAP) : clamp(sn.prot[i] + sn.fort * fortFactor, 0, PROTECTION_CAP);
         d += row[cls] * (h0 / clsHp) * (1 - prot);
       }
       if (d > 0) {
@@ -220,7 +223,7 @@ export function estimateDamage(s: GameState, src: Army, tgt: Army, mode: Mode): 
   tgt.units.forEach((u) => {
     const cls = unitClass(tgt, u);
     if (!byClass[cls]) return;
-    for (const [ff, row] of it.buckets) t += row[cls] * (u.hp / byClass[cls]) * (1 - clamp(baseProtection(s, tgt, u, stationary) + fort * ff, 0, PROTECTION_CAP));
+    for (const [ff, row] of it.buckets) t += row[cls] * (u.hp / byClass[cls]) * (1 - (ff < 0 ? clamp(UNITS[u.type].protection, 0, PROTECTION_CAP) : clamp(baseProtection(s, tgt, u, stationary) + fort * ff, 0, PROTECTION_CAP)));
   });
   return t;
 }

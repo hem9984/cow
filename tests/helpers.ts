@@ -20,6 +20,11 @@ export function run(s: GameState, ticks: number): void {
 export function borderPair(s: GameState, owner: number, other: number): [number, number] | null {
   for (const p of s.provinces) {
     if (!p || p.owner !== owner) continue;
+    // Prefer provinces joined by a road (units move only along roads).
+    for (const nb of s.map.cells[p.id].links) if (s.provinces[nb]?.owner === other) return [p.id, nb];
+  }
+  for (const p of s.provinces) {
+    if (!p || p.owner !== owner) continue;
     for (const nb of s.map.cells[p.id].neighbors) if (s.provinces[nb]?.owner === other) return [p.id, nb];
   }
   return null;
@@ -28,7 +33,7 @@ export function borderPair(s: GameState, owner: number, other: number): [number,
 export function neighbours(s: GameState): [number, number] {
   for (const p of s.provinces) {
     if (!p || p.owner < 0) continue;
-    for (const nb of s.map.cells[p.id].neighbors) {
+    for (const nb of s.map.cells[p.id].links) {
       const q = s.provinces[nb];
       if (q && q.owner >= 0 && q.owner !== p.owner) return [p.owner, q.owner];
     }

@@ -1,6 +1,7 @@
 # Known limitations
 
-- **Geography is procedural**, not a real-world map: the World scenario is a generated 100-nation world.
+- **Earth mode** uses real continents but procedurally generated nations, names and cities; the map does not wrap
+  at the dateline and Antarctica is omitted. Random geography is fully procedural.
 - **Balance is prototype-level.** Numbers follow the spec's seeds and pass the acceptance matchups, but have only
   been tuned through AI-vs-AI simulation, not human playtesting.
 - **Canals** are not generated; ships move only through sea zones. Straits exist for land crossings only.

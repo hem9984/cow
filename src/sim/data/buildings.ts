@@ -28,7 +28,7 @@ export interface BuildingDef {
   defence?: { range: number; attack: number };
 }
 
-export const BUILDINGS: Record<BuildingType, BuildingDef> = {
+export const BUILDINGS = {
   barracks: {
     type: 'barracks', name: 'Barracks', symbol: 'B', maxLevel: 5, maxLevelRural: 2, facility: true,
     cost: { money: 200, goods: 100, steel: 50 }, time: 240, hp: 100,
@@ -109,6 +109,13 @@ export const BUILDINGS: Record<BuildingType, BuildingDef> = {
     cost: { money: 250, goods: 150 }, time: 240, hp: 80,
     description: 'Improves morale in the province.', effect: '+6 morale per level',
   },
+} as Record<BuildingType, BuildingDef>;
+
+BUILDINGS.secretLab = {
+  type: 'secretLab', name: 'Secret Lab', symbol: 'Σ', maxLevel: 3, maxLevelRural: 0, facility: true,
+  cost: { money: 900, goods: 400, steel: 400, oil: 100 }, time: 600, hp: 140,
+  description: 'Develops secret weapons: rocket fighters, railroad guns, flying bombs, rockets and nuclear weapons. Major cities only; its level is hidden from other nations.',
+  effect: 'Secret weapon production',
 };
 
 export const BUILDING_TYPES = Object.keys(BUILDINGS) as BuildingType[];

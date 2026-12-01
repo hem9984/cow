@@ -196,6 +196,42 @@ export function armyCell(s: GameState, a: Army): number {
   return cell;
 }
 
+/** Land army hidden by terrain: every unit is stealthy in the terrain it stands in. */
+export function terrainHidden(s: GameState, a: Army): boolean {
+  if (a.domain !== 'land' || a.embarked || a.carriedBy !== undefined || !a.units.length || a.packed) return false;
+  const t = s.map.cells[armyCell(s, a)].terrain;
+  if (t === 'sea') return false;
+  return a.units.every((u) => {
+    const st = UNITS[u.type].stealthTerrain;
+    return st === 'land' || (!!st && st.includes(t));
+  });
+}
+
+/** A scout of the given nations is close enough to reveal hidden units at (x, y). */
+export function scoutNear(s: GameState, own: Set<number>, x: number, y: number): boolean {
+  for (const b of s.armies) {
+    if (!own.has(b.owner) || b.carriedBy !== undefined) continue;
+    const d = Math.hypot(b.x - x, b.y - y);
+    if (d <= 14 && b.domain === 'land') return true; // bumping into them
+    if (!b.units.some((u) => UNITS[u.type].revealsStealth)) continue;
+    if (d <= armyDetection(b)) return true;
+  }
+  return false;
+}
+
+/** Army composition hidden by level-3 bunkers/fortifications unless a scout is near. */
+export function compositionHidden(s: GameState, viewer: number, a: Army): boolean {
+  if (a.domain !== 'land' || a.owner === viewer || viewer < 0) return false;
+  const own = new Set(viewers(s, viewer));
+  if (own.has(a.owner)) return false;
+  const c = s.map.cells[a.cell];
+  if (!c || Math.abs(c.x - a.x) > 0.5 || Math.abs(c.y - a.y) > 0.5) return false;
+  const p = s.provinces[a.cell];
+  if (!p || !(p.owner === a.owner || isAllied(s, p.owner, a.owner))) return false;
+  if ((p.buildings.fortifications ?? 0) < 3 && (p.buildings.bunker ?? 0) < 3) return false;
+  return !scoutNear(s, own, a.x, a.y);
+}
+
 /** Whether nation `n` can see army `a` given its visible cells. */
 export function armyVisible(s: GameState, n: number, a: Army, vis: Uint8Array, own: Set<number>, allowSpectator = true): boolean {
   if (own.has(a.owner) || s.over) return true;
@@ -203,6 +239,7 @@ export function armyVisible(s: GameState, n: number, a: Army, vis: Uint8Array, o
   if (a.carriedBy !== undefined) return false; // cargo is hidden inside its fleet
   if (!vis[armyCell(s, a)]) return false;
   if (isStealthy(a)) return subDetected(s, own, a);
+  if (terrainHidden(s, a)) return scoutNear(s, own, a.x, a.y);
   return true;
 }
 

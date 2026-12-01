@@ -8,6 +8,7 @@ import { bEff, canEnterLand, isAllied } from './util';
 
 /** Base speed of an army in world units per game hour (slowest unit). */
 export function armyBaseSpeed(a: Army): number {
+  if (a.packed) return 20; // aircraft carried overland by road
   let sp = Infinity;
   for (const u of a.units) sp = Math.min(sp, UNITS[u.type].speed * levelSpeedMult(u.level));
   return sp === Infinity ? 0 : sp;
@@ -84,7 +85,8 @@ function search(s: GameState, a: Army, start: number, target: number, maxNodes: 
     if (++visited > maxNodes) return null;
     const cv = cells[v];
     const gv = g.get(v)!;
-    const nbs = a.domain === 'land' && cv.land ? landNeighbors(cv) : cv.neighbors;
+    // Units travel only along the road / sea-lane network.
+    const nbs = landNeighbors(cv);
     for (const nb of nbs) {
       if (closed.has(nb)) continue;
       const cn = cells[nb];

@@ -5,6 +5,7 @@ import { buildTicks, buildingCostFor, canBuild, canRecruit, moraleTarget, provin
 import { airRange, aircraftAt, airfieldCapacity, basePos, carrierCapacity, carrierLoad, isAirborne } from '../../sim/air';
 import { armyRange, cargoUnits, transportCapacity } from '../../sim/military';
 import { upgradeLocation } from '../../sim/commands';
+import { compositionHidden } from '../../sim/vision';
 import { pathTime } from '../../sim/path';
 import type { Army, BuildingType, GameState, Resources, TargetClass, UnitType } from '../../sim/types';
 import { RES_KEYS, TARGET_CLASSES } from '../../sim/types';
@@ -160,7 +161,7 @@ function productionSection(ui: UICtx, cell: number): HTMLElement {
   const me = ui.session.me;
   const nat = s.nations[me];
   const p = s.provinces[cell]!;
-  const facilities: BuildingType[] = ['barracks', 'tankFactory', 'ordnanceFactory', 'aircraftFactory', 'shipyard'];
+  const facilities: BuildingType[] = ['barracks', 'tankFactory', 'ordnanceFactory', 'aircraftFactory', 'shipyard', 'secretLab'];
   const wrap = h('div');
   for (const f of facilities) {
     const lvl = bLevel(p, f);
@@ -293,6 +294,16 @@ export function armyPanel(ui: UICtx, ids: number[]): HTMLElement {
   if (!armies.length) return h('div', { class: 'muted' }, 'Formation destroyed or out of sight.');
   if (armies.length > 1) return multiPanel(ui, armies);
   const a = armies[0];
+  // Level-3 bunkers / fortifications hide enemy composition unless a scout is near.
+  if (a.owner !== me && (a.concealed !== undefined || compositionHidden(s, me, a))) {
+    return h(
+      'div',
+      null,
+      h('h3', { style: 'margin:0' }, 'Fortified position'),
+      h('div', { class: 'row small', style: 'margin:4px 0' }, flag(s, a.owner), nationName(s, a.owner), relationTag(s, me, a.owner)),
+      h('p', { class: 'small' }, `${a.concealed ?? a.units.length} units behind level-3 fortifications. Bring a scout (armoured car, motorised infantry, recon units or fighters) close to reveal the composition.`),
+    );
+  }
   const own = me >= 0 && a.owner === me;
   const hp = a.units.reduce((t, u) => t + u.hp, 0);
   const max = a.units.reduce((t, u) => t + unitMaxHp(u.type, u.level), 0);

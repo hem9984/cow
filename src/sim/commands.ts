@@ -35,6 +35,8 @@ import {
   isAirBase,
   isAirborne,
   launch,
+  isMissileArmy,
+  hasWarhead,
 } from './air';
 import { armyRange, cargoUnits, transportCapacity } from './military';
 import { canSeeArmy } from './vision';
@@ -142,8 +144,12 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       const cache = new Map<string, number[] | null>();
       for (const a of armies) {
         if (a.domain === 'air') {
-          lastErr = fail('wrong_domain', 'Aircraft use patrol, attack or rebase orders');
-          continue;
+          // Aircraft moved overland to a place without an airfield travel as ground transports.
+          if (a.air !== 'grounded' || isMissileArmy(a) || !target.land) {
+            lastErr = fail('wrong_domain', 'Only grounded aircraft can move overland; use patrol, attack or rebase');
+            continue;
+          }
+          packAircraft(a);
         }
         if (a.carriedBy !== undefined) {
           lastErr = fail('embarked', 'This army is aboard transports — disembark it first');
@@ -253,6 +259,7 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       if (!armies) return fail('invalid_army', 'Invalid army');
       for (const a of armies) {
         if (a.domain === 'air') {
+          if (isMissileArmy(a) && isAirborne(a)) continue; // missiles cannot be aborted
           if (isAirborne(a)) a.air = 'returning';
           a.order = { kind: 'idle' };
           continue;
@@ -311,7 +318,7 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       if (!armies || armies.length < 2) return fail('invalid', 'Select at least two armies');
       const host = armies[0];
       for (const o of armies.slice(1)) {
-        if (o.domain !== host.domain) return fail('mixed_domain', 'Cannot merge land, sea and air formations');
+        if (o.domain !== host.domain || !!o.packed !== !!host.packed) return fail('mixed_domain', 'Cannot merge land, sea and air formations');
         if (o.embarked !== host.embarked || o.carriedBy !== host.carriedBy) return fail('embarked', 'Cannot merge embarked and landed armies');
         if (host.domain === 'air') {
           if (o.base !== host.base || o.carrier !== host.carrier || o.air !== 'grounded' || host.air !== 'grounded') return fail('air_base', 'Aircraft must be grounded at the same base');
@@ -371,6 +378,7 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       const a = ownArmy(s, n, cmd.army);
       if (!a || a.domain !== 'air') return fail('wrong_domain', 'Select aircraft');
       if (!Number.isFinite(cmd.x) || !Number.isFinite(cmd.y)) return fail('invalid_target', 'Invalid location');
+      if (hasWarhead(a)) return fail('one_use', 'Single-use weapons can only strike a target');
       const chk = launchCheck(s, a);
       if (chk) return chk;
       const home = basePos(s, a)!;
@@ -421,6 +429,7 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
     case 'returnBase': {
       const a = ownArmy(s, n, cmd.army);
       if (!a || a.domain !== 'air') return fail('wrong_domain', 'Select aircraft');
+      if (isMissileArmy(a) && isAirborne(a)) return fail('no_abort', 'Missiles cannot be aborted');
       if (isAirborne(a)) a.air = 'returning';
       a.order = { kind: 'idle' };
       return OK;
@@ -432,12 +441,14 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       if (!validCell(s, cmd.cell) || !s.provinces[cmd.cell]) return fail('invalid_target', 'Invalid drop zone');
       if (!isAirBase(s, n, a.cell) || a.path.length || a.embarked || a.inCombat || a.delay > 0 || a.carriedBy !== undefined)
         return fail('not_ready', 'Paratroopers must be idle at one of your working airfields');
+      // Paratroopers take off from an airfield themselves; transport aircraft at the same field extend their range.
       const transports = s.armies.filter((t) => t.owner === n && t.domain === 'air' && t.air === 'grounded' && t.carrier === undefined && t.base === a.cell && t.units.every((u) => UNITS[u.type].transportCapacity));
       const cap = transports.reduce((t, x) => t + transportCapacity2(x), 0);
-      if (cap < a.units.length) return fail('transport', `Need transport aircraft at this airfield for ${a.units.length} paratroopers (capacity ${cap})`);
       const c = s.map.cells[cmd.cell];
-      const range = Math.min(...transports.map((t) => airRange(s, t)));
-      if (dist(a.x, a.y, c.x, c.y) > range) return fail('out_of_range', 'Out of range of the transport aircraft');
+      const withTransports = transports.length > 0 && cap >= a.units.length;
+      const range = withTransports ? Math.max(UNITS.paratrooper.airRange, Math.min(...transports.map((t) => airRange(s, t)))) : UNITS.paratrooper.airRange;
+      if (dist(a.x, a.y, c.x, c.y) > range) return fail('out_of_range', 'Out of range');
+      if (!withTransports) transports.length = 0;
       if (!canEnterLand(s, n, cmd.cell)) return accessProblem(s, n, cmd.cell) ?? fail('no_access', 'Cannot enter that province');
       let need = a.units.length;
       const used: number[] = [];
@@ -727,7 +738,7 @@ function launchCheck(s: GameState, a: Army): CommandResult | null {
   if (a.air === 'refueling') return fail('refueling', 'Aircraft are refuelling');
   if (a.air === 'emergency') return fail('emergency', 'Aircraft have no base — rebase them first');
   if (!baseValid(s, a)) return fail('base_disabled', 'Aircraft cannot launch: their base is lost or its airfield is disabled');
-  if (a.air === 'grounded' && a.carrier === undefined && !bActive(s.provinces[a.base], 'airfield'))
+  if (a.air === 'grounded' && a.carrier === undefined && !isMissileArmy(a) && !bActive(s.provinces[a.base], 'airfield'))
     return fail('base_disabled', 'Aircraft cannot launch from a destroyed airfield');
   return null;
 }
@@ -756,7 +767,14 @@ function splitOff(s: GameState, a: Army, units: Unit[]): Army {
 function strike(s: GameState, a: Army, targetArmy: number | undefined, targetCell: number | undefined): CommandResult {
   const chk = launchCheck(s, a);
   if (chk) return chk;
-  if (!a.units.some((u) => Object.values(UNITS[u.type].attack).some((v) => v > 0))) return fail('no_attack', 'These aircraft cannot attack');
+  if (!hasWarhead(a) && !a.units.some((u) => Object.values(UNITS[u.type].attack).some((v) => v > 0))) return fail('no_attack', 'These aircraft cannot attack');
+  if (isMissileArmy(a) && targetArmy !== undefined) {
+    // Missiles fly to a fixed point: aim at the target's current province.
+    const t = Number.isInteger(targetArmy) ? findArmy(s, targetArmy) : undefined;
+    if (!t || !canSeeArmy(s, a.owner, t)) return fail('not_visible', 'Target not visible');
+    targetCell = t.cell;
+    targetArmy = undefined;
+  }
   const home = basePos(s, a)!;
   let tx: number;
   let ty: number;
@@ -780,3 +798,13 @@ function strike(s: GameState, a: Army, targetArmy: number | undefined, targetCel
 }
 
 export { BUILDINGS, isAllied, friendlyProvince, RES_KEYS };
+
+/** Aircraft moving overland convert into ground transports (unpacked again at a friendly airfield). */
+export function packAircraft(a: Army): void {
+  a.packed = true;
+  a.domain = 'land';
+  a.air = undefined;
+  a.airTimer = undefined;
+  a.carrier = undefined;
+  a.order = { kind: 'idle' };
+}

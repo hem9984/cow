@@ -7,7 +7,7 @@
 
 import type { Army, ChatMessage, Fx, GameEvent, GameState, Nation, Province, Relation } from './types';
 import { decodeBits, encodeBits } from './util';
-import { armyVisible, computeVision, nearestCell, viewers, visionOf } from './vision';
+import { armyVisible, compositionHidden, computeVision, nearestCell, viewers, visionOf } from './vision';
 
 export interface Snapshot {
   tick: number;
@@ -129,7 +129,6 @@ export function buildSnapshot(s: GameState, me: number, cache: SnapshotCache | n
   const provinces: Province[] = [];
   for (const p of s.provinces) {
     if (!p) continue;
-    let out: Province | null = null;
     let key: string;
     if (spectator || own.has(p.owner)) key = 'o' + mm.provKeys[p.id];
     else if (vis[p.id]) key = 'v' + mm.provKeys[p.id];
@@ -138,10 +137,14 @@ export function buildSnapshot(s: GameState, me: number, cache: SnapshotCache | n
       if (cache.provinces.get(p.id) === key) continue;
       cache.provinces.set(p.id, key);
     }
-    if (key[0] === 'o') out = p;
-    else if (key[0] === 'v') out = { ...p, construction: null, queue: [] };
-    else out = { ...p, buildings: {}, bhp: {}, construction: null, queue: [], morale: -1 };
-    provinces.push(out);
+    let prov: Province;
+    if (key[0] === 'o') prov = p;
+    else if (key[0] === 'v') {
+      // Secret Lab levels are never disclosed to other nations.
+      const { secretLab: _lab, ...rest } = p.buildings;
+      prov = { ...p, buildings: rest, construction: null, queue: [] };
+    } else prov = { ...p, buildings: {}, bhp: {}, construction: null, queue: [], morale: -1 };
+    provinces.push(prov);
   }
   const armies: Army[] = [];
   const armyIds: number[] = [];
@@ -152,14 +155,21 @@ export function buildSnapshot(s: GameState, me: number, cache: SnapshotCache | n
     armyIds.push(a.id);
     const mine = own.has(a.owner) || spectator;
     if (cache) {
-      const key = mine ? 'm' + JSON.stringify(a) : 'f' + armyKey(a);
+      const hidden = !mine && compositionHidden(s, me, a);
+    const key = mine ? 'm' + JSON.stringify(a) : (hidden ? 'h' : 'f') + armyKey(a);
       if (cache.armies.get(a.id) === key) continue;
       cache.armies.set(a.id, key);
     }
     if (mine) armies.push(a);
     else {
       const o = a.order.kind === 'patrol' ? { kind: 'patrol', x: a.order.x, y: a.order.y, r: a.order.r } : a.order.kind === 'airStrike' ? { kind: 'airStrike' } : { kind: 'idle' };
-      armies.push({ ...a, path: a.path.slice(0, 1), waypoints: [], order: o as Army['order'], name: undefined, base: -1, carrier: undefined, delay: 0, nextRound: 0, aaReady: 0, upgradeTo: undefined });
+      const out: Army = { ...a, path: a.path.slice(0, 1), waypoints: [], order: o as Army['order'], name: undefined, base: -1, carrier: undefined, delay: 0, nextRound: 0, aaReady: 0, upgradeTo: undefined };
+      // Level-3 bunkers / fortifications hide the composition from non-scouts.
+      if (compositionHidden(s, me, a)) {
+        out.concealed = a.units.length;
+        out.units = [];
+      }
+      armies.push(out);
     }
   }
   if (cache && cache.armies.size > armyIds.length * 2 + 64) {

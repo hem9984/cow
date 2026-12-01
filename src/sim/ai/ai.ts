@@ -19,7 +19,7 @@ import {
   TRADE_RES,
   type TradeRes,
 } from '../economy';
-import { airRange, basePos, baseValid, isAirborne } from '../air';
+import { airRange, basePos, baseValid, hasWarhead, isAirborne } from '../air';
 import { armyRange } from '../military';
 import { stateRandom } from '../rng';
 import type { Army, BuildingType, Command, GameState, Nation, Proposal, Resources, ResKey, UnitType } from '../types';
@@ -136,6 +136,7 @@ const RESEARCH_PRIORITY: UnitType[] = [
   'attackAircraft', 'spArtillery', 'tankDestroyer', 'heavyTank', 'mechanized', 'destroyer', 'mobileAA', 'heavyArtillery',
   'lightCruiser', 'navalBomber', 'stratBomber', 'rocketArtillery', 'submarine', 'assaultGun', 'heavyCruiser', 'battleship',
   'mountainInfantry', 'marine', 'carrier', 'reconTank', 'heavyFighter', 'jetFighter', 'militia', 'commando',
+  'flameTank', 'flyingBomb', 'rocketFighter', 'railroadGun', 'rocket', 'nuclearBomber', 'nuclearRocket',
 ];
 
 function aiResearch(ctx: Ctx): void {
@@ -212,6 +213,7 @@ function aiBuild(ctx: Ctx): void {
       if (t.stratBomber && lvl('aircraftFactory') < 3) add('aircraftFactory', 2);
       if (t.lightCruiser && lvl('shipyard') < 2 && needsNavy(ctx)) add('shipyard', 2.5);
       if (ctx.day >= 3) add('aaEmplacement', 1.5 - lvl('aaEmplacement') * 0.7);
+      if (ctx.day >= 7 && s.settings.features.secretWeapons && ctx.skill > 0.5) add('secretLab', 2.2 - lvl('secretLab') * 0.6);
     } else if (c.isCity && core) {
       if (lvl('tankFactory') < 1 && ctx.day >= 3) add('tankFactory', 2);
       if (lvl('ordnanceFactory') < 1 && ctx.day >= 2) add('ordnanceFactory', 1.5);
@@ -280,6 +282,9 @@ function pickUnit(ctx: Ctx, cell: number): UnitType | null {
     [bestOf(nat, ['stratBomber']), 2],
     [bestOf(nat, ['mountainInfantry', 'commando']), 2],
     [bestOf(nat, ['engineers']), 1],
+    [bestOf(nat, ['nuclearRocket', 'nuclearBomber', 'rocket', 'flyingBomb']), ctx.enemies.length ? 2 : 0],
+    [bestOf(nat, ['flameTank']), 2],
+    [bestOf(nat, ['railroadGun']), 1],
   ];
   if (needsNavy(ctx)) {
     options.push([bestOf(nat, ['destroyer']), 5], [bestOf(nat, ['heavyCruiser', 'lightCruiser']), 3], [bestOf(nat, ['battleship', 'battlecruiser']), 2]);
@@ -564,6 +569,10 @@ function aiAir(ctx: Ctx): void {
       if (fighters && a.order.kind === 'idle' && a.air === 'grounded') cmd(ctx, { type: 'intercept', army: a.id });
       continue;
     }
+    if (hasWarhead(a)) {
+      if (a.air === 'grounded') aiStrikeWithWarhead(ctx, a);
+      continue;
+    }
     if (a.air === 'grounded' && a.units.length < (ctx.day >= 4 ? 3 : 2)) {
       if (fighters && a.order.kind === 'idle') cmd(ctx, { type: 'intercept', army: a.id });
       continue;
@@ -609,6 +618,25 @@ function aiAir(ctx: Ctx): void {
       else if (a.order.kind === 'idle') cmd(ctx, { type: 'intercept', army: a.id });
     }
   }
+}
+
+/** One-use weapons: hit the strongest visible enemy concentration in range, never near our own forces. */
+function aiStrikeWithWarhead(ctx: Ctx, a: Army): void {
+  const { s } = ctx;
+  const home = basePos(s, a);
+  if (!home) return;
+  const range = airRange(s, a);
+  let radius = 0;
+  for (const u of a.units) radius = Math.max(radius, UNITS[u.type].warhead?.radius ?? 0);
+  let best: Army | null = null;
+  let bv = 8;
+  for (const e of ctx.seenEnemies) {
+    if (e.domain === 'air' || dist(home.x, home.y, e.x, e.y) > range) continue;
+    if (ctx.myArmies.some((m) => m.domain !== 'air' && dist(m.x, m.y, e.x, e.y) < radius + 10)) continue;
+    const v = armyPower(e);
+    if (v > bv) ((bv = v), (best = e));
+  }
+  if (best) cmd(ctx, { type: 'airStrike', army: a.id, targetArmy: best.id });
 }
 
 function aiNavy(ctx: Ctx): void {

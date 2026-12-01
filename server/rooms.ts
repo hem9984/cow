@@ -429,6 +429,7 @@ export interface CreateBody {
   difficulty?: unknown;
   nations?: unknown;
   mapSize?: unknown;
+  geography?: unknown;
   coalitionCap?: unknown;
   startForces?: unknown;
   startResources?: unknown;
@@ -468,6 +469,7 @@ export function settingsFromBody(body: CreateBody): CreateOptions | { error: str
     if (!(cap >= 2 && cap <= 100)) return { error: 'Coalition cap must be between 2 and 100' };
     opts.nations = nations;
     opts.mapSize = mapSize;
+    opts.geography = body.geography === 'earth' ? 'earth' : 'random';
     opts.coalitionCap = cap;
     opts.playerCap = Math.max(1, Math.min(nations, Math.round(Number(body.playerCap ?? nations)) || nations));
     opts.startForces = (['none', 'light', 'standard', 'heavy'].includes(String(body.startForces)) ? String(body.startForces) : 'standard') as GameSettings['startForces'];
@@ -480,6 +482,7 @@ export function settingsFromBody(body: CreateBody): CreateOptions | { error: str
       insurgency: f.insurgency !== false,
       market: f.market !== false,
       implicitTransports: f.implicitTransports !== false,
+      secretWeapons: f.secretWeapons !== false,
     };
     const v = body.victory && typeof body.victory === 'object' ? (body.victory as Record<string, unknown>) : {};
     const num = (x: unknown, d: number) => (typeof x === 'number' && Number.isFinite(x) ? x : d);

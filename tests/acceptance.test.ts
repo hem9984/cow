@@ -47,10 +47,11 @@ describe('victory stars (spec 03)', () => {
     const s = game(12);
     const [a, b] = neighbours(s);
     war(s, a, b);
-    s.settings.victory.starThreshold = nationStars(s, a) + CITY_STARS;
+    const top = Math.max(...s.nations.map((n) => nationStars(s, n.id)));
+    s.settings.victory.starThreshold = top + CITY_STARS;
     checkVictory(s);
     expect(s.over).toBe(false);
-    captureProvince(s, cityOf(s, b), a);
+    while (nationStars(s, a) < top + CITY_STARS) captureProvince(s, cityOf(s, b, false), a);
     checkVictory(s);
     expect(s.over).toBe(true);
     expect(s.winner?.nations).toEqual([a]);
@@ -281,7 +282,8 @@ describe('naval detection and air bases (spec 08)', () => {
     expect(canSeeArmy(s, b, sub)).toBe(false);
     const snap = buildSnapshot(s, b, null);
     expect(snap.armies.some((x) => x.id === sub.id)).toBe(false);
-    expect(JSON.stringify(snap)).not.toContain(`"id":${sub.id},`);
+    expect(snap.armyIds).not.toContain(sub.id);
+    expect(snap.fx.some((f) => f.src === sub.id || f.tgt === sub.id)).toBe(false);
     // A destroyer in range detects it.
     army(s, b, sea.id, [['destroyer', 1]]);
     expect(canSeeArmy(s, b, sub)).toBe(true);

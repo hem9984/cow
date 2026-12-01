@@ -103,6 +103,7 @@ function settingsForm(multiplayer: boolean): SettingsForm {
   // Custom-mode controls.
   const nations = h('input', { type: 'number', min: 2, max: 100, value: 8, inputmode: 'numeric' }) as HTMLInputElement;
   const size = h('select', null, ...['tiny', 'small', 'medium', 'large', 'world'].map((v) => h('option', { value: v }, v[0].toUpperCase() + v.slice(1)))) as HTMLSelectElement;
+  const geo = h('select', null, h('option', { value: 'random' }, 'Random continents'), h('option', { value: 'earth' }, 'Earth (real continents)')) as HTMLSelectElement;
   const starT = h('input', { type: 'number', min: 0, step: 10, placeholder: 'auto', inputmode: 'numeric' }) as HTMLInputElement;
   const coalT = h('input', { type: 'number', min: 0, step: 10, placeholder: 'auto', inputmode: 'numeric' }) as HTMLInputElement;
   const days = h('input', { type: 'number', min: 0, max: 200, value: 24, inputmode: 'numeric' }) as HTMLInputElement;
@@ -118,6 +119,7 @@ function settingsForm(multiplayer: boolean): SettingsForm {
     ['insurgency', 'Morale-driven insurgency'],
     ['market', 'Resource market'],
     ['implicitTransports', 'Landing craft at any coast'],
+    ['secretWeapons', 'Secret weapons (rockets, nuclear)'],
   ];
   const featBoxes = feats.map(([k, label]) => {
     const cb = h('input', { type: 'checkbox', checked: true }) as HTMLInputElement;
@@ -130,6 +132,8 @@ function settingsForm(multiplayer: boolean): SettingsForm {
     nations,
     h('label', null, 'Map size'),
     size,
+    h('label', null, 'Geography'),
+    geo,
     h('label', null, 'Star threshold'),
     starT,
     h('label', null, 'Coalition threshold'),
@@ -151,6 +155,7 @@ function settingsForm(multiplayer: boolean): SettingsForm {
     speed.value = sc.speed;
     nations.value = String(sc.nations);
     size.value = sc.mapSize;
+    geo.value = sc.geography ?? 'random';
   };
   scenario.addEventListener('change', sync);
   const toggle = () => (custom.style.display = mode.value === 'custom' ? '' : 'none');
@@ -194,6 +199,7 @@ function settingsForm(multiplayer: boolean): SettingsForm {
       if (m === 'custom') {
         opts.nations = Math.max(2, Math.min(100, Number(nations.value) || 8));
         opts.mapSize = size.value as GameSettings['mapSize'];
+        opts.geography = geo.value as GameSettings['geography'];
         opts.coalitionCap = Math.max(2, Number(cap.value) || 10);
         opts.startForces = forces.value as GameSettings['startForces'];
         opts.startResources = Number(res.value);
@@ -231,7 +237,7 @@ function rulesSummary(s: GameSettings, stars: number): HTMLElement {
   if (v.timeLimitDays) items.push(`Time limit: ${v.timeLimitDays} game days (most stars wins)`);
   items.push(s.coalitions ? `Coalitions up to ${s.coalitionCap} members` : 'Free-for-all: no formal coalitions');
   items.push(`Speed: ${SPEED_NAMES[s.speed]}`);
-  const FEAT: Record<string, string> = { doctrines: 'doctrines', espionage: 'espionage', insurgency: 'insurgency', market: 'market', implicitTransports: 'landing craft' };
+  const FEAT: Record<string, string> = { doctrines: 'doctrines', espionage: 'espionage', insurgency: 'insurgency', market: 'market', implicitTransports: 'landing craft', secretWeapons: 'secret weapons' };
   const f = Object.entries(s.features).filter(([, on]) => on).map(([k]) => FEAT[k] ?? k);
   items.push(`Features: ${f.join(', ') || 'core rules only'}`);
   return h('ul', { class: 'small rules' }, ...items.map((t) => h('li', null, t)));

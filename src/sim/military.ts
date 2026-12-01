@@ -10,11 +10,12 @@ import {
   ENGAGE_DIST,
   GAME_HOUR,
   HEAL_RATE,
+  REFUEL_TICKS,
 } from './constants';
 import { BUILDINGS, buildingMaxHp } from './data/buildings';
 import { bonusLevel } from './data/research';
 import { UNITS, unitMaxHp } from './data/units';
-import { airCombat, damageInfrastructure, handleBaseLoss, isAirborne, stepAA, stepAirArmy, type AirMove, carrierCapacity } from './air';
+import { airCombat, damageInfrastructure, handleBaseLoss, isAirborne, stepAA, stepAirArmy, type AirMove, carrierCapacity, isAirBase, aircraftAt, airfieldCapacity } from './air';
 import { applyIntents, computeIntent, type DamageIntent, isStationary, zeroTable } from './combat';
 import { findPath, moveSpeed } from './path';
 import type { Army, BuildingType, GameState, Province } from './types';
@@ -131,6 +132,7 @@ function stepArmyMovement(s: GameState, a: Army, engagedWith: Map<number, Army[]
   }
   if (!a.path.length) {
     if (a.waypoints.length && !a.inCombat) nextWaypoint(s, a);
+    else if (a.packed) unpackAircraft(s, a);
     return;
   }
   const next = a.path[0];
@@ -277,7 +279,16 @@ export function captureProvince(s: GameState, cell: number, newOwner: number): v
   for (const a of s.armies) {
     if (a.domain === 'air' && a.carrier === undefined && a.base === cell && a.owner !== newOwner && !isAllied(s, a.owner, newOwner)) handleBaseLoss(s, a);
   }
-  if (prev >= 0 && s.nations[prev].capital === cell) relocateCapital(s, prev);
+  if (prev >= 0 && s.nations[prev].capital === cell) {
+    // The conqueror seizes part of the treasury when a capital falls.
+    if (newOwner >= 0) {
+      const loot = Math.floor(s.nations[prev].res.money * 0.25);
+      s.nations[prev].res.money -= loot;
+      s.nations[newOwner].res.money += loot;
+      addEvent(s, 'capital', `${nationName(s, newOwner)} seized $${loot} from the ${s.nations[prev].adjective} treasury.`, [newOwner, prev], cell);
+    }
+    relocateCapital(s, prev);
+  }
   if (prev >= 0 && !s.provinces.some((q) => q && q.owner === prev)) eliminateNation(s, prev, newOwner);
 }
 
@@ -658,3 +669,16 @@ export function stepMilitary(s: GameState): void {
 }
 
 export type { Province };
+
+/** Packed aircraft become an air wing again at a friendly, working airfield with room. */
+function unpackAircraft(s: GameState, a: Army): void {
+  if (a.inCombat || !isAirBase(s, a.owner, a.cell)) return;
+  if (aircraftAt(s, a.cell) + a.units.length > airfieldCapacity(s, a.cell)) return;
+  a.packed = false;
+  a.domain = 'air';
+  a.base = a.cell;
+  a.air = 'refueling';
+  a.airTimer = REFUEL_TICKS;
+  a.order = { kind: 'idle' };
+  a.embarked = false;
+}

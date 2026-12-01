@@ -3,7 +3,7 @@
 A browser-based, real-time WWII-era grand strategy game (an original game in the genre) built to the
 *Master Game Design & Development Specification v2.0*. Matches support up to **100 players** on a world map,
 formal coalitions of up to 10, province conquest where every major city is worth **10 victory stars**, a
-49-unit catalogue with five research levels, air and naval warfare with proximity anti-air, and speed presets
+56-unit catalogue (including Secret Lab weapons) with research levels, air and naval warfare with proximity anti-air, and speed presets
 from a 40-minute **Blitz** to a multi-day **Marathon**. Desktop and phone browsers are both supported.
 
 ## Running
@@ -48,7 +48,8 @@ The client can also be hosted statically and pointed at a server with `VITE_SERV
 
 ## Playing
 
-- **Single-player**: choose a scenario (Duel, Skirmish, Regional, Continental, World War), speed and victory
+- **Single-player**: choose a scenario (Duel, Skirmish, Regional, Continental, World War, or Earth with real
+  continents), speed and victory
   mode (standard star threshold, coalition, total conquest, free-for-all or fully custom), then pick a country.
   Local games can be paused and run at 0.5–8× the preset speed; they autosave to the browser.
 - **Multiplayer**: host a match (it opens in a lobby), players claim countries — a country can never be

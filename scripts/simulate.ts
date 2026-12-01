@@ -11,6 +11,7 @@ import type { GameState } from '../src/sim/types';
 const seed = Number(process.argv[2] ?? 42);
 const nations = Number(process.argv[3] ?? 8);
 const days = Number(process.argv[4] ?? 24);
+const geography = (process.argv[6] ?? 'random') as 'random' | 'earth';
 const size = (process.argv[5] ?? 'medium') as 'tiny' | 'small' | 'medium' | 'large' | 'world';
 
 function check(s: GameState): void {
@@ -24,7 +25,7 @@ function check(s: GameState): void {
 }
 
 const t0 = Date.now();
-const s = createGame({ seed, nations, mapSize: size, victory: { starThreshold: 0, coalitionThreshold: 0, totalConquest: true, timeLimitDays: days, tieRule: 'lowestId' } });
+const s = createGame({ seed, nations, mapSize: size, geography, victory: { starThreshold: 0, coalitionThreshold: 0, totalConquest: true, timeLimitDays: days, tieRule: 'lowestId' } });
 console.log(`map cells=${s.map.cells.length} land=${s.provinces.filter(Boolean).length} nations=${s.nations.length} stars=${totalStars(s)} gen=${Date.now() - t0}ms`);
 const start = Date.now();
 const ticks: number[] = [];

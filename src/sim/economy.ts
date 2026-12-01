@@ -184,6 +184,7 @@ export function canBuild(s: GameState, nation: number, cell: number, b: Building
     if (bLevel(p, rb) < rl) return { ok: false, code: 'requires', reason: `Requires ${BUILDINGS[rb].name} level ${rl}`, level };
   }
   if (p.owner !== p.core && (b === 'industry' || b === 'recruitment') && level > 1) return { ok: false, code: 'occupied', reason: 'Occupied provinces: level 1 only', level };
+  if (b === 'secretLab' && !s.settings.features.secretWeapons) return { ok: false, code: 'disabled', reason: 'Secret weapons are disabled in this match', level };
   if (bCondition(p, b) > 0 && bCondition(p, b) < 0.75) return { ok: false, code: 'damaged', reason: 'Repair the building before upgrading', level };
   return { ok: true, level };
 }
@@ -284,7 +285,8 @@ export function canRecruit(s: GameState, nation: number, cell: number, type: Uni
   if (fl < def.facilityLevel) return { ok: false, code: 'facility', reason: `Requires ${BUILDINGS[def.facility].name} level ${def.facilityLevel}` };
   if (!bActive(p, def.facility)) return { ok: false, code: 'facility_disabled', reason: `${BUILDINGS[def.facility].name} is disabled — repair it first` };
   if (def.domain === 'sea' && !c.coastal) return { ok: false, code: 'coastal', reason: 'Coastal province required' };
-  if (def.domain === 'air') {
+  if (def.facility === 'secretLab' && !s.settings.features.secretWeapons) return { ok: false, code: 'disabled', reason: 'Secret weapons are disabled in this match' };
+  if (def.domain === 'air' && !def.missile) {
     if (!bActive(p, 'airfield')) return { ok: false, code: 'airfield', reason: 'Requires an active airfield in the province' };
     const queued = p.queue.filter((q) => UNITS[q.unit].domain === 'air').length;
     if (aircraftAt(s, cell) + queued + 1 > airfieldCapacity(s, cell)) return { ok: false, code: 'capacity', reason: 'Airfield capacity reached — expand the airfield or rebase aircraft' };
@@ -319,7 +321,7 @@ export function spawnUnit(s: GameState, owner: number, cell: number, type: UnitT
   const unit = makeUnit(type, level);
   let spawnCell = cell;
   if (def.domain === 'sea') {
-    const sea = c.neighbors.find((n) => !s.map.cells[n].land);
+    const sea = c.links.find((n) => !s.map.cells[n].land) ?? c.neighbors.find((n) => !s.map.cells[n].land);
     if (sea === undefined) return;
     spawnCell = sea;
   }
@@ -358,6 +360,7 @@ export function researchAvailable(s: GameState, n: number, id: string): Research
   if (!node) return { ok: false, code: 'invalid', reason: 'Unknown research' };
   if (nat.done.includes(id)) return { ok: false, code: 'done', reason: 'Already researched', node };
   if (nat.research.some((j) => j.node === id)) return { ok: false, code: 'in_progress', reason: 'Already in progress', node };
+  if (node.unlocks.unit && UNITS[node.unlocks.unit].facility === 'secretLab' && !s.settings.features.secretWeapons) return { ok: false, code: 'disabled', reason: 'Secret weapons are disabled in this match', node };
   if (currentDay(s) < node.day) return { ok: false, code: 'too_early', reason: `Available on day ${node.day}`, node };
   for (const p of node.prereqs) {
     if (!nat.done.includes(p)) return { ok: false, code: 'prereq', reason: `Requires ${RESEARCH_BY_ID[p]?.name ?? p}`, node };

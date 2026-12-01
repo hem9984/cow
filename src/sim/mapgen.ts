@@ -1,6 +1,7 @@
 import { Delaunay } from 'd3-delaunay';
 import { Rng } from './rng';
-import type { Cell, EdgeType, MapData, MapSize, ResKey, Terrain } from './types';
+import type { Cell, EdgeType, Geography, MapData, MapSize, ResKey, Terrain } from './types';
+import { EARTH_CONTINENTS, earthAspect, earthContinent, isEarthLand, toLonLat } from './earth';
 import { TERRAIN } from './data/terrain';
 import { provinceName } from './data/names';
 import { CITY_STARS } from './constants';
@@ -126,49 +127,161 @@ function components(cells: Cell[], pred: (c: Cell) => boolean): number[][] {
   return out;
 }
 
-export function generateMap(seed: number, nationCount: number, size: MapSize): GeneratedMap {
-  const rng = new Rng(seed);
-  const { w, h } = MAP_SIZES[size] ?? MAP_SIZES.medium;
-
-  // 1. Jittered grid points + Lloyd relaxation.
-  let pts: [number, number][] = [];
-  for (let y = SPACING / 2; y < h; y += SPACING * 0.88) {
-    for (let x = SPACING / 2; x < w; x += SPACING) {
-      pts.push([
-        Math.min(w - 1, Math.max(1, x + rng.range(-0.45, 0.45) * SPACING)),
-        Math.min(h - 1, Math.max(1, y + rng.range(-0.45, 0.45) * SPACING)),
-      ]);
-    }
+/** Deterministic 32-bit hash of a string (for per-edge randomness shared by both neighbours). */
+function strHash(str: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
   }
+  return h >>> 0;
+}
+
+const r1 = (v: number) => Math.round(v * 10) / 10;
+
+/**
+ * Natural-looking border between two Voronoi vertices: recursive midpoint
+ * displacement seeded by the (unordered) endpoints, so the two provinces that
+ * share the edge generate exactly the same wiggly line. Map-frame edges stay straight.
+ */
+function wiggle(ax: number, ay: number, bx: number, by: number, w: number, h: number): number[] {
+  const onFrame = (x: number, y: number) => x <= 0.05 || y <= 0.05 || x >= w - 0.05 || y >= h - 0.05;
+  const len = Math.hypot(bx - ax, by - ay);
+  if ((onFrame(ax, ay) && onFrame(bx, by)) || len < 7) return [];
+  // Canonical direction so both sides agree.
+  const flip = ax > bx || (ax === bx && ay > by);
+  const [x0, y0, x1, y1] = flip ? [bx, by, ax, ay] : [ax, ay, bx, by];
+  const rng = new Rng(strHash(`${x0},${y0},${x1},${y1}`));
+  const amp = rng.range(0.06, 0.2); // some borders are almost straight, some very wavy
+  const pts: [number, number][] = [
+    [x0, y0],
+    [x1, y1],
+  ];
+  const depth = len > 40 ? 3 : len > 18 ? 2 : 1;
+  let a = amp;
+  for (let d = 0; d < depth; d++) {
+    const next: [number, number][] = [pts[0]];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [px, py] = pts[i];
+      const [qx, qy] = pts[i + 1];
+      const l = Math.hypot(qx - px, qy - py);
+      const off = rng.range(-1, 1) * a * l;
+      const nx = -(qy - py) / (l || 1);
+      const ny = (qx - px) / (l || 1);
+      const t = rng.range(0.4, 0.6);
+      next.push([r1(px + (qx - px) * t + nx * off), r1(py + (qy - py) * t + ny * off)], pts[i + 1]);
+    }
+    pts.splice(0, pts.length, ...next);
+    a *= 0.7;
+  }
+  const inner = pts.slice(1, -1);
+  if (flip) inner.reverse();
+  return inner.flat();
+}
+
+/** Variable-density Poisson-disc sampling: province sizes vary across the map. */
+function samplePoints(rng: Rng, w: number, h: number, density: ValueNoise, spacing: number): [number, number][] {
+  const rAt = (x: number, y: number) => spacing * (0.72 + 0.62 * density.fbm(x / 420, y / 420, 3));
+  const rMin = spacing * 0.62;
+  const cs = rMin / Math.SQRT2;
+  const gw = Math.ceil(w / cs);
+  const gh = Math.ceil(h / cs);
+  const grid = new Int32Array(gw * gh).fill(-1);
+  const pts: [number, number][] = [];
+  const active: number[] = [];
+  const add = (x: number, y: number) => {
+    pts.push([x, y]);
+    grid[Math.floor(y / cs) * gw + Math.floor(x / cs)] = pts.length - 1;
+    active.push(pts.length - 1);
+  };
+  add(rng.range(0, w), rng.range(0, h));
+  while (active.length) {
+    const ai = rng.int(0, active.length - 1);
+    const [px, py] = pts[active[ai]];
+    const r = rAt(px, py);
+    let placed = false;
+    for (let k = 0; k < 20; k++) {
+      const ang = rng.range(0, Math.PI * 2);
+      const d = rng.range(r, r * 1.6);
+      const x = px + Math.cos(ang) * d;
+      const y = py + Math.sin(ang) * d;
+      if (x < 1 || y < 1 || x > w - 1 || y > h - 1) continue;
+      const rr = rAt(x, y);
+      const gx = Math.floor(x / cs);
+      const gy = Math.floor(y / cs);
+      const span = Math.ceil((spacing * 1.4) / cs);
+      let ok = true;
+      for (let yy = Math.max(0, gy - span); ok && yy <= Math.min(gh - 1, gy + span); yy++) {
+        for (let xx = Math.max(0, gx - span); xx <= Math.min(gw - 1, gx + span); xx++) {
+          const j = grid[yy * gw + xx];
+          if (j < 0) continue;
+          const [qx, qy] = pts[j];
+          if (Math.hypot(qx - x, qy - y) < Math.min(rr, rAt(qx, qy))) {
+            ok = false;
+            break;
+          }
+        }
+      }
+      if (ok) {
+        add(x, y);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) active.splice(ai, 1);
+  }
+  return pts;
+}
+
+export function mapDims(size: MapSize, geography: Geography): { w: number; h: number } {
+  const base = MAP_SIZES[size] ?? MAP_SIZES.medium;
+  if (geography === 'earth') return { w: base.w, h: Math.round(base.w * earthAspect()) };
+  return { w: base.w, h: base.h };
+}
+
+export function generateMap(seed: number, nationCount: number, size: MapSize, geography: Geography = 'random'): GeneratedMap {
+  const rng = new Rng(seed);
+  const { w, h } = mapDims(size, geography);
+
+  // 1. Irregular province seeds (varying size and neighbour count), one light relaxation pass.
+  const densityNoise = new ValueNoise(rng);
+  // Enough provinces per nation: Earth has less land, so its provinces are smaller.
+  const landFrac = geography === 'earth' ? 0.27 : 0.48;
+  const spacing = Math.max(24, Math.min(SPACING, Math.sqrt((w * h * landFrac) / (Math.max(nationCount, 4) * 24 * 1.52))));
+  let pts = samplePoints(rng, w, h, densityNoise, spacing);
   let delaunay = Delaunay.from(pts);
   let voronoi = delaunay.voronoi([0, 0, w, h]);
-  for (let iter = 0; iter < 2; iter++) {
-    pts = pts.map((p, i) => {
-      const poly = voronoi.cellPolygon(i);
-      if (!poly) return p;
-      let cx = 0;
-      let cy = 0;
-      const n = poly.length - 1;
-      for (let k = 0; k < n; k++) {
-        cx += poly[k][0];
-        cy += poly[k][1];
-      }
-      return [cx / n, cy / n];
-    });
-    delaunay = Delaunay.from(pts);
-    voronoi = delaunay.voronoi([0, 0, w, h]);
-  }
+  pts = pts.map((p, i) => {
+    const poly = voronoi.cellPolygon(i);
+    if (!poly) return p;
+    let cx = 0;
+    let cy = 0;
+    const n = poly.length - 1;
+    for (let k = 0; k < n; k++) {
+      cx += poly[k][0];
+      cy += poly[k][1];
+    }
+    // Only half-way toward the centroid: keeps shapes irregular but avoids slivers.
+    return [(p[0] + cx / n) / 2, (p[1] + cy / n) / 2];
+  });
+  delaunay = Delaunay.from(pts);
+  voronoi = delaunay.voronoi([0, 0, w, h]);
 
-  const cells: Cell[] = pts.map((p, i) => {
+  // Raw Voronoi rings; wiggly borders are added once land and sea are known.
+  const rings: number[][] = pts.map((_, i) => {
     const poly = voronoi.cellPolygon(i) ?? [];
-    const flat: number[] = [];
-    for (let k = 0; k < poly.length - 1; k++) flat.push(Math.round(poly[k][0] * 10) / 10, Math.round(poly[k][1] * 10) / 10);
+    const out: number[] = [];
+    for (let k = 0; k < poly.length - 1; k++) out.push(r1(poly[k][0]), r1(poly[k][1]));
+    return out;
+  });
+  const cells: Cell[] = pts.map((p, i) => {
     return {
       id: i,
-      x: Math.round(p[0] * 10) / 10,
-      y: Math.round(p[1] * 10) / 10,
-      poly: flat,
+      x: r1(p[0]),
+      y: r1(p[1]),
+      poly: [],
       neighbors: [...voronoi.neighbors(i)],
+      links: [],
       land: false,
       terrain: 'sea' as Terrain,
       coastal: false,
@@ -177,38 +290,76 @@ export function generateMap(seed: number, nationCount: number, size: MapSize): G
       resource: 'food' as ResKey,
       stars: 0,
       island: -1,
+      continent: -1,
     };
   });
 
-  // 2. Elevation from continent blobs + fractal noise.
+  // 2. Land and elevation: real continents (Earth) or noise-shaped landmasses (random).
   const elevNoise = new ValueNoise(rng);
   const moistNoise = new ValueNoise(rng);
-  const blobCount = Math.max(4, Math.min(Math.round(nationCount / 2), Math.round((w * h) / 400000)) + rng.int(0, 1));
-  const blobs: { x: number; y: number; r: number }[] = [];
-  for (let i = 0; i < blobCount * 6 && blobs.length < blobCount; i++) {
-    const b = { x: rng.range(w * 0.12, w * 0.88), y: rng.range(h * 0.15, h * 0.85), r: rng.range(0.24, 0.36) * Math.min(w, h) };
-    if (blobs.every((o) => Math.hypot(o.x - b.x, o.y - b.y) > (o.r + b.r) * 0.55)) blobs.push(b);
-  }
-  const elev = cells.map((c) => {
-    let e = 0;
-    for (const b of blobs) {
-      const d = Math.hypot(c.x - b.x, c.y - b.y) / b.r;
-      e = Math.max(e, 1 - d * d);
+  let elev: number[];
+  if (geography === 'earth') {
+    elev = cells.map((c) => elevNoise.fbm(c.x / 160, c.y / 160, 5));
+    for (const c of cells) {
+      const [lon, lat] = toLonLat(c.x, c.y, w, h);
+      c.land = isEarthLand(lon, lat);
     }
-    const n = elevNoise.fbm(c.x / 260, c.y / 260, 5);
-    let v = e * 0.65 + n * 0.55;
-    // Push edges to ocean.
-    const edge = Math.min(c.x, w - c.x, c.y, h - c.y) / (SPACING * 2.5);
-    if (edge < 1) v -= (1 - edge) * 0.6;
-    return v;
-  });
-  const sorted = [...elev].sort((a, b) => a - b);
-  const seaLevel = sorted[Math.floor(sorted.length * 0.52)];
-  for (const c of cells) c.land = elev[c.id] > seaLevel;
+  } else {
+    const blobCount = Math.max(4, Math.min(Math.round(nationCount / 2), Math.round((w * h) / 400000)) + rng.int(0, 1));
+    const blobs: { x: number; y: number; r: number }[] = [];
+    for (let i = 0; i < blobCount * 6 && blobs.length < blobCount; i++) {
+      const b = { x: rng.range(w * 0.12, w * 0.88), y: rng.range(h * 0.15, h * 0.85), r: rng.range(0.24, 0.36) * Math.min(w, h) };
+      if (blobs.every((o) => Math.hypot(o.x - b.x, o.y - b.y) > (o.r + b.r) * 0.55)) blobs.push(b);
+    }
+    elev = cells.map((c) => {
+      let e = 0;
+      for (const b of blobs) {
+        const d = Math.hypot(c.x - b.x, c.y - b.y) / b.r;
+        e = Math.max(e, 1 - d * d);
+      }
+      const n = elevNoise.fbm(c.x / 260, c.y / 260, 5);
+      let v = e * 0.65 + n * 0.55;
+      // Push edges to ocean.
+      const edge = Math.min(c.x, w - c.x, c.y, h - c.y) / (SPACING * 2.5);
+      if (edge < 1) v -= (1 - edge) * 0.6;
+      return v;
+    });
+    const sorted = [...elev].sort((a, b) => a - b);
+    const seaLevel = sorted[Math.floor(sorted.length * 0.52)];
+    for (const c of cells) c.land = elev[c.id] > seaLevel;
+  }
 
   // 3. Clean up: tiny islands -> sea, tiny lakes -> land.
-  for (const comp of components(cells, (c) => c.land)) if (comp.length < 4) for (const id of comp) cells[id].land = false;
+  const minIsland = geography === 'earth' ? 2 : 4;
+  for (const comp of components(cells, (c) => c.land)) if (comp.length < minIsland) for (const id of comp) cells[id].land = false;
   for (const comp of components(cells, (c) => !c.land)) if (comp.length < 5) for (const id of comp) cells[id].land = true;
+
+  // Province outlines: borders touching land wiggle; open-sea borders stay straight (smaller map data).
+  const edgeOwners = new Map<string, number[]>();
+  const ekey = (ax: number, ay: number, bx: number, by: number) => (ax < bx || (ax === bx && ay < by) ? `${ax},${ay},${bx},${by}` : `${bx},${by},${ax},${ay}`);
+  rings.forEach((r, i) => {
+    const n = r.length / 2;
+    for (let k = 0; k < n; k++) {
+      const key = ekey(r[k * 2], r[k * 2 + 1], r[((k + 1) % n) * 2], r[((k + 1) % n) * 2 + 1]);
+      const l = edgeOwners.get(key);
+      if (l) l.push(i);
+      else edgeOwners.set(key, [i]);
+    }
+  });
+  rings.forEach((r, i) => {
+    const n = r.length / 2;
+    const flat: number[] = [];
+    for (let k = 0; k < n; k++) {
+      const ax = r[k * 2];
+      const ay = r[k * 2 + 1];
+      const bx = r[((k + 1) % n) * 2];
+      const by = r[((k + 1) % n) * 2 + 1];
+      flat.push(ax, ay);
+      const owners = edgeOwners.get(ekey(ax, ay, bx, by)) ?? [i];
+      if (owners.some((o) => cells[o].land)) flat.push(...wiggle(ax, ay, bx, by, w, h));
+    }
+    cells[i].poly = flat;
+  });
 
   const landComps = components(cells, (c) => c.land);
   landComps.forEach((comp, i) => comp.forEach((id) => (cells[id].island = i)));
@@ -223,7 +374,7 @@ export function generateMap(seed: number, nationCount: number, size: MapSize): G
     if (!c.land) continue;
     const e = elev[c.id];
     const m = moistNoise.fbm(c.x / 300, c.y / 300, 4);
-    const lat = Math.abs(c.y / h - 0.5) * 2; // 0 equator .. 1 pole
+    const lat = geography === 'earth' ? Math.min(1, Math.abs(toLonLat(c.x, c.y, w, h)[1]) / 72) : Math.abs(c.y / h - 0.5) * 2; // 0 equator .. 1 pole
     let t: Terrain;
     if (e >= mountain) t = 'mountains';
     else if (e >= hill) t = 'hills';
@@ -353,6 +504,28 @@ export function generateMap(seed: number, nationCount: number, size: MapSize): G
   // Water bodies.
   components(cells, (c) => !c.land).forEach((comp, i) => comp.forEach((id) => (cells[id].island = i)));
   addStraits(cells);
+  // Continents (map layer): real continents on Earth, landmasses otherwise.
+  let continents: string[];
+  if (geography === 'earth') {
+    continents = EARTH_CONTINENTS;
+    for (const c of cells) if (c.land) c.continent = earthContinent(...toLonLat(c.x, c.y, w, h));
+  } else {
+    const big = landComps.map((comp, i) => ({ i, n: comp.length })).sort((a, b) => b.n - a.n);
+    const names: string[] = [];
+    const usedC = new Set<string>();
+    const idx = new Map<number, number>();
+    big.forEach(({ i, n }) => {
+      if (n >= 25) {
+        idx.set(i, names.length);
+        names.push(continentName(rng, usedC));
+      }
+    });
+    const other = names.length;
+    names.push('Islands');
+    for (const c of cells) if (c.land) c.continent = idx.get(c.island) ?? other;
+    continents = names;
+  }
+  buildLinks(cells, rng);
   // Sea names: group into named seas by coarse grid.
   for (const c of cells) {
     if (c.land) continue;
@@ -360,7 +533,7 @@ export function generateMap(seed: number, nationCount: number, size: MapSize): G
   }
   nameSeas(cells, rng);
 
-  return { map: { seed, width: w, height: h, cells }, owners, capitals };
+  return { map: { seed, width: w, height: h, cells, geography, continents }, owners, capitals };
 }
 
 function nameSeas(cells: Cell[], rng: Rng): void {
@@ -416,9 +589,9 @@ function addStraits(cells: Cell[]): void {
   }
 }
 
-/** Land neighbours of a cell including strait crossings. */
+/** Cells reachable in one move along the road / sea-lane network (includes straits). */
 export function landNeighbors(c: Cell): number[] {
-  return c.straits ? [...c.neighbors, ...c.straits] : c.neighbors;
+  return c.links;
 }
 
 export function edgeType(map: MapData, a: number, b: number): EdgeType | null {
@@ -426,7 +599,7 @@ export function edgeType(map: MapData, a: number, b: number): EdgeType | null {
   const cb = map.cells[b];
   if (!ca || !cb) return null;
   if (ca.straits?.includes(b)) return 'strait';
-  if (!ca.neighbors.includes(b)) return null;
+  if (!ca.neighbors.includes(b) && !ca.links.includes(b)) return null;
   if (ca.land && cb.land) return 'land';
   if (!ca.land && !cb.land) return 'sea';
   return 'embarkation';
@@ -446,10 +619,26 @@ export function validateMap(map: MapData): string[] {
       if (n === c.id) errors.push(`cell ${c.id} neighbours itself`);
     }
     for (const n of c.straits ?? []) if (!cells[n]?.straits?.includes(c.id)) errors.push(`strait ${c.id}->${n} is not symmetric`);
+    for (const n of c.links) if (!cells[n]?.links.includes(c.id)) errors.push(`link ${c.id}->${n} is not symmetric`);
+    if (c.land && c.coastal && !c.links.some((n) => !cells[n].land)) errors.push(`coastal cell ${c.id} has no sea lane`);
     if (c.land && c.island < 0) errors.push(`land cell ${c.id} has no landmass`);
     if (c.stars !== 0 && c.stars !== CITY_STARS) errors.push(`cell ${c.id} awards ${c.stars} stars`);
     if (c.stars && !c.isCity) errors.push(`non-city ${c.id} awards stars`);
   });
+  // Every landmass is connected by roads.
+  const seen = new Set<number>();
+  const landmasses = new Set<number>();
+  for (const c of cells) {
+    if (!c.land || seen.has(c.id)) continue;
+    if (landmasses.has(c.island)) errors.push(`landmass ${c.island} is split by the road network`);
+    landmasses.add(c.island);
+    const stack = [c.id];
+    seen.add(c.id);
+    while (stack.length) {
+      const id = stack.pop()!;
+      for (const n of cells[id].links) if (cells[n].land && cells[n].island === c.island && !seen.has(n)) (seen.add(n), stack.push(n));
+    }
+  }
   const names = new Set<string>();
   for (const c of cells) {
     if (!c.land) continue;
@@ -457,4 +646,89 @@ export function validateMap(map: MapData): string[] {
     names.add(c.name);
   }
   return errors;
+}
+
+function continentName(rng: Rng, used: Set<string>): string {
+  const A = ['Ost', 'Var', 'Kel', 'Mar', 'Thal', 'Sor', 'Aur', 'Bel', 'Cad', 'Ner', 'Ves', 'Ard', 'Lun', 'Gal'];
+  const B = ['ica', 'onia', 'esia', 'aria', 'antis', 'ea', 'or', 'ia'];
+  for (let i = 0; i < 50; i++) {
+    const n = rng.pick(A) + rng.pick(B);
+    if (!used.has(n)) {
+      used.add(n);
+      return n;
+    }
+  }
+  return 'Continent ' + used.size;
+}
+
+/**
+ * Movement network ("roads" and sea lanes). Province borders are shared with
+ * every geometric neighbour, but units travel only along links: a spanning tree
+ * per landmass / water body (so everything stays reachable) plus a random
+ * share of extra links, so provinces have varying numbers of roads.
+ */
+function buildLinks(cells: Cell[], rng: Rng): void {
+  const add = (a: number, b: number) => {
+    if (cells[a].links.includes(b)) return;
+    cells[a].links.push(b);
+    cells[b].links.push(a);
+  };
+  for (const land of [true, false]) {
+    const edges: [number, number, number][] = [];
+    for (const c of cells) {
+      if (c.land !== land) continue;
+      for (const nb of c.neighbors) if (nb > c.id && cells[nb].land === land) edges.push([Math.hypot(cells[nb].x - c.x, cells[nb].y - c.y) * rng.range(0.85, 1.15), c.id, nb]);
+    }
+    edges.sort((a, b) => a[0] - b[0]);
+    const parent = cells.map((c) => c.id);
+    const find = (x: number): number => (parent[x] === x ? x : (parent[x] = find(parent[x])));
+    const extra: [number, number][] = [];
+    for (const [, a, b] of edges) {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) {
+        parent[ra] = rb;
+        add(a, b);
+      } else extra.push([a, b]);
+    }
+    const p = land ? 0.42 : 0.3;
+    for (const [a, b] of extra) if (rng.chance(p)) add(a, b);
+  }
+  // Ports: every coastal province reaches the sea through at least one lane.
+  for (const c of cells) {
+    if (!c.land) continue;
+    const seas = c.neighbors.filter((n) => !cells[n].land).sort((a, b) => Math.hypot(cells[a].x - c.x, cells[a].y - c.y) - Math.hypot(cells[b].x - c.x, cells[b].y - c.y));
+    seas.forEach((sea, i) => {
+      if (i === 0 || rng.chance(0.25)) add(c.id, sea);
+    });
+  }
+  for (const c of cells) for (const st of c.straits ?? []) add(c.id, st);
+}
+
+/**
+ * Control point of the (quadratic) curve drawn for a road or sea lane between
+ * two linked cells. About a third of roads are straight; the rest bend by a
+ * deterministic amount. Shared by rendering and movement display.
+ */
+export function roadControl(map: MapData, a: number, b: number): [number, number] {
+  const lo = Math.min(a, b);
+  const hi = Math.max(a, b);
+  const ca = map.cells[lo];
+  const cb = map.cells[hi];
+  const mx = (ca.x + cb.x) / 2;
+  const my = (ca.y + cb.y) / 2;
+  const r = new Rng(strHash(`${map.seed}:${lo}:${hi}`)).next();
+  if (r < 0.33) return [mx, my];
+  const len = Math.hypot(cb.x - ca.x, cb.y - ca.y);
+  const off = (r < 0.665 ? -1 : 1) * (0.08 + ((r * 7) % 1) * 0.2) * len;
+  return [mx - ((cb.y - ca.y) / (len || 1)) * off, my + ((cb.x - ca.x) / (len || 1)) * off];
+}
+
+/** Point on the road curve from cell a to cell b at parameter t (0 = a, 1 = b). */
+export function roadPoint(map: MapData, a: number, b: number, t: number): [number, number] {
+  const [qx, qy] = roadControl(map, a, b);
+  const A = map.cells[a];
+  const B = map.cells[b];
+  const u = 1 - t;
+  return [u * u * A.x + 2 * u * t * qx + t * t * B.x, u * u * A.y + 2 * u * t * qy + t * t * B.y];
 }

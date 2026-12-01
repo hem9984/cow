@@ -79,7 +79,73 @@ export function basePos(s: GameState, a: Army): { x: number; y: number } | null 
 
 export function baseValid(s: GameState, a: Army): boolean {
   if (a.carrier !== undefined) return basePos(s, a) !== null;
+  // Missiles launch from any friendly province (they never return).
+  if (isMissileArmy(a)) return friendlyProvince(s, a.owner, a.base) || a.air !== 'grounded';
   return isAirBase(s, a.owner, a.base);
+}
+
+/** Flying bombs and rockets: no airfield needed, one-use, cannot be aborted. */
+export function isMissileArmy(a: Army): boolean {
+  return a.units.length > 0 && a.units.every((u) => !!UNITS[u.type].missile);
+}
+
+/** Can this air army be shot at (rockets cannot be intercepted)? */
+export function interceptable(a: Army): boolean {
+  return !a.units.every((u) => UNITS[u.type].missile && !UNITS[u.type].missile!.interceptable);
+}
+
+export function hasWarhead(a: Army): boolean {
+  return a.units.some((u) => !!UNITS[u.type].warhead);
+}
+
+/**
+ * Warhead detonation: every unit within the radius (friend or foe, ignoring
+ * protection) loses a share of its HP, falling off with distance; buildings
+ * and morale suffer. The weapon itself is consumed.
+ */
+export function detonate(s: GameState, a: Army, x: number, y: number): void {
+  let radius = 0;
+  let keep = 1;
+  let infra = 0;
+  let morale = 0;
+  let nuclear = false;
+  for (const u of a.units) {
+    const w = UNITS[u.type].warhead;
+    if (!w) continue;
+    radius = Math.max(radius, w.radius);
+    keep *= 1 - w.damage;
+    infra += w.infra;
+    morale += w.morale;
+    nuclear ||= !!w.nuclear;
+  }
+  const dmg = 1 - keep;
+  for (const t of s.armies) {
+    if (t === a || !t.units.length || t.carriedBy !== undefined) continue;
+    if (t.domain === 'air' && isAirborne(t)) continue;
+    const d = Math.hypot(t.x - x, t.y - y);
+    if (d > radius) continue;
+    const f = dmg * (1 - 0.5 * (d / radius));
+    const before = t.units.length;
+    for (const u of t.units) u.hp -= unitMaxHp(u.type, u.level) * f;
+    t.units = t.units.filter((u) => u.hp > 0.01);
+    const killed = before - t.units.length;
+    if (killed && t.owner >= 0) s.nations[t.owner].stats.unitsLost += killed;
+    if (killed && a.owner >= 0 && t.owner !== a.owner) s.nations[a.owner].stats.unitsKilled += killed;
+    t.lastCombat = s.tick;
+  }
+  for (const p of s.provinces) {
+    if (!p) continue;
+    const c = s.map.cells[p.id];
+    const d = Math.hypot(c.x - x, c.y - y);
+    if (d > radius + 20) continue;
+    const f = d <= radius * 0.5 ? 1 : 0.5;
+    damageInfrastructure(s, p, infra * f);
+    p.morale = Math.max(0, p.morale - morale * f);
+  }
+  const cell = s.map.cells.reduce((best, c) => (Math.hypot(c.x - x, c.y - y) < Math.hypot(best.x - x, best.y - y) ? c : best), s.map.cells[a.cell]);
+  addFx(s, { kind: nuclear ? 'nuke' : 'bomb', x, y, src: a.id });
+  addEvent(s, nuclear ? 'nuke' : 'attacked', nuclear ? `${nationName(s, a.owner)} detonated a nuclear weapon over ${cell.name}!` : `A ${nationName(s, a.owner)} missile struck ${cell.name}.`, nuclear ? [] : [a.owner, s.provinces[cell.id]?.owner ?? -1].filter((o) => o >= 0), cell.id, [a.id]);
+  a.units = [];
 }
 
 /** One-way operational radius from base (return fuel reserved). */
@@ -298,6 +364,10 @@ export function stepAirArmy(s: GameState, a: Army, moves: AirMove[]): void {
       if (!flyTo(a, tp.x, tp.y, sp)) break;
       // Arrived.
       if (a.order.kind === 'airStrike') {
+        if (hasWarhead(a)) {
+          detonate(s, a, a.x, a.y);
+          return;
+        }
         airStrike(s, a);
         a.air = 'returning';
       } else if (a.order.kind === 'rebase') {
@@ -319,6 +389,10 @@ export function stepAirArmy(s: GameState, a: Army, moves: AirMove[]): void {
       break;
     }
     case 'returning': {
+      if (isMissileArmy(a) || hasWarhead(a) && !home) {
+        detonate(s, a, a.x, a.y); // one-use weapons never come back
+        return;
+      }
       if (!home || !baseValid(s, a)) {
         divert(s, a);
         break;
@@ -375,7 +449,7 @@ function stepParatroopers(s: GameState, a: Army, moves: AirMove[]): void {
     const t = findArmy(s, id);
     if (t) for (const u of t.units) cap += UNITS[u.type].transportCapacity ?? 0;
   }
-  if (a.units.length > cap) {
+  if (o.transports.length && a.units.length > cap) {
     const lost = a.units.length - cap;
     a.units = a.units.slice(0, cap);
     if (a.owner >= 0) s.nations[a.owner].stats.unitsLost += lost;
@@ -464,7 +538,7 @@ function patrolCombat(s: GameState, a: Army, grid: { near(x: number, y: number, 
   for (const t of near) {
     if (!t.units.length || !isAtWar(s, a.owner, t.owner) || t.carriedBy !== undefined) continue;
     if (t.domain === 'air' || isAirborne(t)) {
-      if (!isAirborne(t)) continue; // grounded aircraft are not air targets
+      if (!isAirborne(t) || !interceptable(t)) continue; // grounded aircraft and rockets are not air targets
       if (!airTarget || t.units.length > airTarget.units.length) airTarget = t;
     } else {
       if (isStealthy(t) && !subDetected(s, own, t)) continue;
@@ -487,7 +561,7 @@ function interceptCheck(s: GameState, a: Army, grid: { near(x: number, y: number
   let best: Army | null = null;
   let bd = Infinity;
   for (const t of grid.near(home.x, home.y, r)) {
-    if (!isAirborne(t) || !isAtWar(s, a.owner, t.owner) || !canSeeArmy(s, a.owner, t)) continue;
+    if (!isAirborne(t) || !interceptable(t) || !isAtWar(s, a.owner, t.owner) || !canSeeArmy(s, a.owner, t)) continue;
     const d = dist(home.x, home.y, t.x, t.y);
     if (d < bd) ((bd = d), (best = t));
   }
@@ -550,7 +624,7 @@ export function stepAA(s: GameState, moves: AirMove[]): void {
     // One eligible shot per cooldown: the first hostile aircraft whose path crossed the radius.
     let hit: AirMove | null = null;
     for (const m of moves) {
-      if (!m.a.units.length || !isAtWar(s, src.owner, m.a.owner)) continue;
+      if (!m.a.units.length || !isAtWar(s, src.owner, m.a.owner) || !interceptable(m.a)) continue;
       if (segDist(src.x, src.y, m.x0, m.y0, m.a.x, m.a.y) > src.r) continue;
       if (!hit || m.a.id < hit.a.id) hit = m;
     }

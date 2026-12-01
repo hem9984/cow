@@ -11,6 +11,7 @@ import { play } from '../sound';
 import { settings, type MapLayer } from '../ui/common';
 import type { LastKnown } from '../ui/windows';
 import { Camera } from './camera';
+import { roadControl, roadPoint } from '../../sim/mapgen';
 import { drawSilhouette } from './sprites';
 
 export interface RenderState {
@@ -46,6 +47,7 @@ interface Particle {
 }
 
 const SEA = '#27496a';
+export const CONTINENT_COLORS = ['#c9a45c', '#8fb26b', '#7f9fc9', '#d08b5b', '#b98fc4', '#6fb7ad', '#c4c07a', '#a5a5a5'];
 const SEA_DEEP = '#1d3a55';
 const NEUTRAL = '#8a8a7a';
 const RES_COLOR: Record<ResKey, string> = { food: '#b9c56b', steel: '#8d94a1', oil: '#4a4440', goods: '#c4904e', money: '#d9c04a', manpower: '#a77' };
@@ -76,7 +78,7 @@ export class MapRenderer {
   readonly cam = new Camera();
   private paths: Path2D[] = [];
   private bbox: Float32Array;
-  private edges = new Map<number, [number, number, number, number]>();
+  private edges = new Map<number, number[]>();
   private coast = new Path2D();
   private roads = new Path2D();
   private seaLanes = new Path2D();
@@ -127,23 +129,19 @@ export class MapRenderer {
       for (const nb of c.neighbors) {
         if (map.cells[nb].land) continue;
         const e = this.edges.get(Math.min(c.id, nb) * 100000 + Math.max(c.id, nb));
-        if (!e) continue;
-        this.coast.moveTo(e[0], e[1]);
-        this.coast.lineTo(e[2], e[3]);
+        if (e) polyline(this.coast, e);
       }
     }
+    // Roads and sea lanes follow the movement network; many of them curve.
     for (const c of map.cells) {
-      for (const nb of c.neighbors) {
+      for (const nb of c.links) {
         if (nb < c.id) continue;
         const o = map.cells[nb];
-        const path = c.land && o.land ? this.roads : this.seaLanes;
+        const strait = c.straits?.includes(nb);
+        const path = strait ? this.straits : c.land && o.land ? this.roads : this.seaLanes;
+        const [qx, qy] = roadControl(map, c.id, nb);
         path.moveTo(c.x, c.y);
-        path.lineTo(o.x, o.y);
-      }
-      for (const st of c.straits ?? []) {
-        if (st < c.id) continue;
-        this.straits.moveTo(c.x, c.y);
-        this.straits.lineTo(map.cells[st].x, map.cells[st].y);
+        path.quadraticCurveTo(qx, qy, o.x, o.y);
       }
       if (c.land && !c.isCity) {
         this.junctions.moveTo(c.x + 2.2, c.y);
@@ -163,13 +161,15 @@ export class MapRenderer {
     this.cam.clamp();
   }
 
+  private hitCtx = document.createElement('canvas').getContext('2d')!;
   cellAt(state: GameState, wx: number, wy: number): number {
-    // Voronoi property: containing cell has the nearest centre.
+    // Exact test against the (wiggly) outlines, falling back to the nearest centre.
     let best = -1;
     let bd = Infinity;
     for (const c of state.map.cells) {
       const b = c.id * 4;
       if (wx < this.bbox[b] - 1 || wx > this.bbox[b + 2] + 1 || wy < this.bbox[b + 1] - 1 || wy > this.bbox[b + 3] + 1) continue;
+      if (this.hitCtx.isPointInPath(this.paths[c.id], wx, wy)) return c.id;
       const d = (c.x - wx) ** 2 + (c.y - wy) ** 2;
       if (d < bd) ((bd = d), (best = c.id));
     }
@@ -197,6 +197,11 @@ export class MapRenderer {
         const rel = o < 0 ? 'ins' : o === me ? 'me' : me >= 0 && isAllied(s, me, o) ? 'ally' : me >= 0 && isAtWar(s, me, o) ? 'war' : me >= 0 && napInForce(s, me, o) ? 'nap' : me >= 0 && s.rightOfWay[o]?.[me] ? 'row' : 'peace';
         key = 'd:' + rel;
         base = () => ({ me: '#4f9a52', ally: '#4a86c8', war: '#b8433a', nap: '#c8a83a', row: '#7fae9c', peace: '#8d8b80', ins: '#555555' })[rel];
+        break;
+      }
+      case 'continents': {
+        key = 'c:' + c.continent;
+        base = () => CONTINENT_COLORS[c.continent % CONTINENT_COLORS.length] ?? NEUTRAL;
         break;
       }
       case 'infrastructure':
@@ -234,8 +239,7 @@ export class MapRenderer {
       const pa = state.provinces[a];
       const pb = state.provinces[b];
       if (!pa || !pb || pa.owner === pb.owner) continue;
-      path.moveTo(e[0], e[1]);
-      path.lineTo(e[2], e[3]);
+      polyline(path, e);
     }
     this.borders = path;
   }
@@ -258,13 +262,13 @@ export class MapRenderer {
       if (session.local && !session.visible[nearestCellQuick(session.state, f.x, f.y)]) continue;
       const inView = f.x > vx0 - 50 && f.x < vx1 + 50 && f.y > vy0 - 50 && f.y < vy1 + 50;
       if (!inView) continue;
-      const life = settings.reduceMotion ? 700 : f.kind === 'destroyed' || f.kind === 'bomb' ? 1400 : f.kind === 'capture' ? 1500 : 900;
+      const life = settings.reduceMotion ? 700 : f.kind === 'nuke' ? 3200 : f.kind === 'destroyed' || f.kind === 'bomb' ? 1400 : f.kind === 'capture' ? 1500 : 900;
       this.particles.push({ kind: f.kind, x: f.x, y: f.y, fx: f.fx, fy: f.fy, born: now, life, seed: f.id % 997 });
       const near = Math.min(1, this.cam.zoom / 1.2);
       if (f.kind === 'battle') play('gun', near);
       else if (f.kind === 'artillery' || f.kind === 'shipFire' || f.kind === 'coastal') play('artillery', near);
       else if (f.kind === 'flak') play('flak', near);
-      else if (f.kind === 'destroyed' || f.kind === 'bomb') play('explosion', near);
+      else if (f.kind === 'destroyed' || f.kind === 'bomb' || f.kind === 'nuke') play('explosion', f.kind === 'nuke' ? 1 : near);
       else if (f.kind === 'airAttack') play('plane', near);
     }
     if (this.particles.length > 400) this.particles.splice(0, this.particles.length - 400);
@@ -497,7 +501,14 @@ export class MapRenderer {
       ctx.setLineDash([6 / z, 4 / z]);
       ctx.beginPath();
       ctx.moveTo(a.x, a.y);
-      for (const p of a.path) ctx.lineTo(cells[p].x, cells[p].y);
+      let last = a.cell;
+      a.path.forEach((p, i) => {
+        if (i > 0 && cells[last].links.includes(p)) {
+          const [qx, qy] = roadControl(this.map, last, p);
+          ctx.quadraticCurveTo(qx, qy, cells[p].x, cells[p].y);
+        } else ctx.lineTo(cells[p].x, cells[p].y);
+        last = p;
+      });
       ctx.stroke();
       ctx.setLineDash([]);
       const n = a.path.length;
@@ -654,6 +665,24 @@ export class MapRenderer {
           explosion(ctx, sx - 5, sy + 4, Math.max(0, t - 0.15), 6 * zs);
           break;
         }
+        case 'nuke': {
+          // Flash, fireball and expanding shock ring.
+          const r = 60 * this.cam.zoom;
+          ctx.globalAlpha = Math.max(0, 1 - t * 2);
+          ctx.fillStyle = '#fffbe6';
+          ctx.beginPath();
+          ctx.arc(sx, sy, r * 0.6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.globalAlpha = 1;
+          explosion(ctx, sx, sy, t, r);
+          ctx.globalAlpha = 1 - t;
+          ctx.strokeStyle = '#ffd27a';
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.arc(sx, sy, r * (0.3 + t * 1.4), 0, Math.PI * 2);
+          ctx.stroke();
+          break;
+        }
         case 'destroyed':
         case 'bomb':
           explosion(ctx, sx, sy, t, 16 * zs);
@@ -767,14 +796,26 @@ export class MapRenderer {
   private displayPos = new Map<number, { x: number; y: number }>();
   private lastFrame = performance.now();
   private smoothed(a: Army, dt: number): [number, number] {
+    // Ground and naval units follow the drawn (possibly curved) road between cells.
+    let tx = a.x;
+    let ty = a.y;
+    if (a.domain !== 'air' && a.path.length) {
+      const A = this.map.cells[a.cell];
+      const B = this.map.cells[a.path[0]];
+      if (A && B && A.links.includes(B.id)) {
+        const total = Math.hypot(B.x - A.x, B.y - A.y);
+        const t = total > 0 ? Math.max(0, Math.min(1, 1 - Math.hypot(B.x - a.x, B.y - a.y) / total)) : 1;
+        [tx, ty] = roadPoint(this.map, A.id, B.id, t);
+      }
+    }
     let p = this.displayPos.get(a.id);
-    if (!p || Math.hypot(p.x - a.x, p.y - a.y) > 60 || settings.reduceMotion) {
-      p = { x: a.x, y: a.y };
+    if (!p || Math.hypot(p.x - tx, p.y - ty) > 60 || settings.reduceMotion) {
+      p = { x: tx, y: ty };
       this.displayPos.set(a.id, p);
     } else {
       const k = 1 - Math.exp(-dt * 10);
-      p.x += (a.x - p.x) * k;
-      p.y += (a.y - p.y) * k;
+      p.x += (tx - p.x) * k;
+      p.y += (ty - p.y) * k;
     }
     return this.cam.toScreen(p.x, p.y);
   }
@@ -818,7 +859,7 @@ export class MapRenderer {
           const [sx, sy] = pos(a);
           x += sx;
           y += sy;
-          units += a.units.length;
+          units += a.concealed ?? a.units.length;
         }
         x /= g.length;
         y /= g.length;
@@ -887,7 +928,7 @@ export class MapRenderer {
         const code = a.owner >= 0 ? state.nations[a.owner].code : 'INS';
         ctx.fillText(code, x + bw + 2 + (w - bw - 4) / 2, y + hgt / 2 - 3.5);
         ctx.font = 'bold 9px system-ui, sans-serif';
-        ctx.fillText(String(a.units.length), x + bw + 2 + (w - bw - 4) / 2, y + hgt / 2 + 4.5);
+        ctx.fillText(a.concealed !== undefined ? `?${a.concealed}` : String(a.units.length), x + bw + 2 + (w - bw - 4) / 2, y + hgt / 2 + 4.5);
         let hp = 0;
         let max = 0;
         for (const u of a.units) {
@@ -1019,18 +1060,30 @@ function drawBuildingChip(ctx: CanvasRenderingContext2D, x: number, y: number, s
   ctx.textBaseline = 'top';
 }
 
-function sharedEdge(a: number[], b: number[]): [number, number, number, number] | null {
-  const pts: number[] = [];
-  for (let i = 0; i < a.length; i += 2) {
-    for (let j = 0; j < b.length; j += 2) {
-      if (Math.abs(a[i] - b[j]) < 0.25 && Math.abs(a[i + 1] - b[j + 1]) < 0.25) {
-        pts.push(a[i], a[i + 1]);
-        break;
-      }
-    }
+/** The border polyline two neighbouring outlines share (in a's order, handling wrap-around). */
+function sharedEdge(a: number[], b: number[]): number[] | null {
+  const keys = new Set<string>();
+  for (let j = 0; j < b.length; j += 2) keys.add(b[j] + ',' + b[j + 1]);
+  const n = a.length / 2;
+  const on: boolean[] = [];
+  for (let i = 0; i < n; i++) on.push(keys.has(a[i * 2] + ',' + a[i * 2 + 1]));
+  const count = on.filter(Boolean).length;
+  if (count < 2) return null;
+  // Start right after a point that is not shared, so the run is contiguous.
+  let start = on.findIndex((v, i) => v && !on[(i - 1 + n) % n]);
+  if (start < 0) start = 0;
+  const out: number[] = [];
+  for (let k = 0; k < n; k++) {
+    const i = (start + k) % n;
+    if (!on[i]) break;
+    out.push(a[i * 2], a[i * 2 + 1]);
   }
-  if (pts.length < 4) return null;
-  return [pts[0], pts[1], pts[2], pts[3]];
+  return out.length >= 4 ? out : null;
+}
+
+function polyline(path: Path2D, pts: number[]): void {
+  path.moveTo(pts[0], pts[1]);
+  for (let i = 2; i < pts.length; i += 2) path.lineTo(pts[i], pts[i + 1]);
 }
 
 export function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {

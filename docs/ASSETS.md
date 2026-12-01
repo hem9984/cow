@@ -11,6 +11,7 @@ are bundled. Placeholder status: none — these are the shipping assets.
 | Terrain glyphs (mountains, hills, forest, desert, tundra, marsh) | map | — | `renderer.ts` `drawGlyph` | project-original | terrain colour |
 | Combat effects (muzzle flashes, artillery arcs, flak bursts, attack runs, explosions, capture ring) | effects | — | `renderer.ts` `drawParticles` | project-original | static markers (reduce-motion) |
 | Sound effects (gunfire, artillery, flak, explosion, aircraft, UI click) | audio | — | WebAudio synthesis, `src/client/sound.ts` | project-original | silent |
+| World land polygons (Earth map mode) | map data | — | Natural Earth 1:110m via the `world-atlas` npm package | Natural Earth: public domain; world-atlas: ISC | random geography |
 | Favicon star | UI | — | inline SVG in `index.html` | project-original | — |
 | Emoji icons in menus and resources | UI | — | the device's system emoji font | platform font | text labels shown alongside |
 

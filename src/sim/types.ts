@@ -80,7 +80,16 @@ export type UnitType =
   | 'longRangeSub'
   | 'carrier'
   | 'escortCarrier'
-  | 'troopTransport';
+  | 'troopTransport'
+  // armour (special)
+  | 'flameTank'
+  // secret weapons (Secret Lab)
+  | 'railroadGun'
+  | 'rocketFighter'
+  | 'flyingBomb'
+  | 'rocket'
+  | 'nuclearBomber'
+  | 'nuclearRocket';
 
 export type BuildingType =
   | 'barracks'
@@ -98,7 +107,8 @@ export type BuildingType =
   | 'aaEmplacement'
   | 'recruitment'
   | 'radar'
-  | 'propaganda';
+  | 'propaganda'
+  | 'secretLab';
 
 /** Edge type between two neighbouring map nodes. */
 export type EdgeType = 'land' | 'sea' | 'embarkation' | 'strait';
@@ -122,13 +132,21 @@ export interface Cell {
   island: number;
   /** Extra one-hop crossings (straits) to land cells across narrow water. */
   straits?: number[];
+  /** Movement network: roads (land-land), sea lanes (sea-sea), ports (land-sea) and straits. */
+  links: number[];
+  /** Continent index into MapData.continents (land only, -1 for sea). */
+  continent: number;
 }
+
+export type Geography = 'random' | 'earth';
 
 export interface MapData {
   seed: number;
   width: number;
   height: number;
   cells: Cell[];
+  geography: Geography;
+  continents: string[];
 }
 
 export interface Unit {
@@ -194,6 +212,10 @@ export interface Army {
   airTimer?: number;
   /** Tick of last combat involvement (for UI / healing). */
   lastCombat: number;
+  /** Aircraft travelling overland as ground transports (no airfield at the destination). */
+  packed?: boolean;
+  /** Snapshot only: composition hidden by level-3 bunkers/fortifications; number of units. */
+  concealed?: number;
   /** Ticks this army has spent landing (amphibious penalty window). */
   landedAt?: number;
   name?: string;
@@ -355,7 +377,8 @@ export interface GameEvent {
     | 'info'
     | 'attacked'
     | 'destroyed'
-    | 'aa';
+    | 'aa'
+    | 'nuke';
   text: string;
   cell?: number;
   /** Related entity ids (armies). */
@@ -366,7 +389,7 @@ export interface GameEvent {
 export interface Fx {
   id: number;
   tick: number;
-  kind: 'battle' | 'artillery' | 'flak' | 'airAttack' | 'shipFire' | 'destroyed' | 'bomb' | 'capture' | 'coastal';
+  kind: 'battle' | 'artillery' | 'flak' | 'airAttack' | 'shipFire' | 'destroyed' | 'bomb' | 'capture' | 'coastal' | 'nuke';
   x: number;
   y: number;
   /** Source position, when the source may be shown. */
@@ -415,6 +438,8 @@ export interface Features {
   market: boolean;
   /** Land armies may board built-in landing craft at any coast. */
   implicitTransports: boolean;
+  /** Secret Lab weapons: flying bombs, rockets, rocket fighters, railroad guns and nuclear weapons. */
+  secretWeapons: boolean;
 }
 
 export interface GameSettings {
@@ -424,6 +449,8 @@ export interface GameSettings {
   nations: number;
   difficulty: Difficulty;
   mapSize: MapSize;
+  /** Random procedural continents or the real Earth. */
+  geography: Geography;
   speed: SpeedPreset;
   victory: VictoryRules;
   /** Formal coalitions allowed (false = free-for-all). */

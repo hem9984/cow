@@ -175,7 +175,7 @@ describe('movement', () => {
     const atk = army(s, x, pair[0], [['infantry', 1]]);
     army(s, y, pair[1], [['infantry', 4]]);
     applyCommand(s, x, { type: 'move', armies: [atk.id], cell: pair[1] });
-    run(s, 600);
+    run(s, 2500);
     expect(s.provinces[pair[1]]!.owner).toBe(y);
     expect(s.events.some((e) => e.kind === 'battle')).toBe(true);
   });

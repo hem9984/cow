@@ -16,6 +16,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   nations: 8,
   difficulty: 'normal',
   mapSize: 'medium',
+  geography: 'random',
   speed: 'standard',
   victory: { starThreshold: 0, coalitionThreshold: 0, totalConquest: true, timeLimitDays: 24, tieRule: 'lowestId' },
   coalitions: true,
@@ -74,7 +75,7 @@ export function resolveSettings(input: CreateOptions): GameSettings {
   const sc = SCENARIO_BY_ID[input.scenario ?? ''] ?? null;
   const settings: GameSettings = {
     ...DEFAULT_SETTINGS,
-    ...(sc ? { scenario: sc.id, mapSize: sc.mapSize, nations: sc.nations, speed: sc.speed, playerCap: sc.nations } : {}),
+    ...(sc ? { scenario: sc.id, mapSize: sc.mapSize, geography: sc.geography ?? 'random', nations: sc.nations, speed: sc.speed, playerCap: sc.nations } : {}),
     ...input,
     features: { ...DEFAULT_FEATURES, ...(input.features ?? {}) },
   };
@@ -86,7 +87,7 @@ export function resolveSettings(input: CreateOptions): GameSettings {
 
 export function createGame(input: CreateOptions = {}): GameState {
   const settings = resolveSettings(input);
-  const gen = generateMap(settings.seed, settings.nations, settings.mapSize);
+  const gen = generateMap(settings.seed, settings.nations, settings.mapSize, settings.geography);
   const total = gen.map.cells.reduce((t, c) => t + c.stars, 0);
   // Victory defaults derive from the scenario and the map's total stars.
   const sc = SCENARIO_BY_ID[settings.scenario] ?? SCENARIO_BY_ID.regional;
@@ -231,7 +232,7 @@ export function createGame(input: CreateOptions = {}): GameState {
   for (const a of s.armies) {
     if (a.domain !== 'sea') continue;
     const c = s.map.cells[a.cell];
-    const sea = c.neighbors.find((nb) => !s.map.cells[nb].land);
+    const sea = c.links.find((nb) => !s.map.cells[nb].land) ?? c.neighbors.find((nb) => !s.map.cells[nb].land);
     if (sea !== undefined) {
       a.cell = sea;
       a.x = s.map.cells[sea].x;
@@ -291,7 +292,7 @@ export function serializeState(s: GameState): string {
 
 export function deserializeState(json: string, map?: MapData): GameState {
   const raw = JSON.parse(json);
-  const m = map ?? generateMap(raw.settings.seed, raw.settings.nations, raw.settings.mapSize).map;
+  const m = map ?? generateMap(raw.settings.seed, raw.settings.nations, raw.settings.mapSize, raw.settings.geography ?? 'random').map;
   delete raw.mapSeed;
   return { ...raw, fx: raw.fx ?? [], map: m } as GameState;
 }

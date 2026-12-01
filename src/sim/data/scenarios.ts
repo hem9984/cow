@@ -1,13 +1,14 @@
 // Scenario presets (spec 03/15). A scenario fixes the map, nation count and
 // default rules; the host may override rules in Custom mode.
 
-import type { Features, GameSettings, MapSize, SpeedPreset, VictoryRules } from '../types';
+import type { Features, GameSettings, Geography, MapSize, SpeedPreset, VictoryRules } from '../types';
 
 export interface Scenario {
   id: string;
   name: string;
   description: string;
   mapSize: MapSize;
+  geography?: Geography;
   nations: number;
   speed: SpeedPreset;
   /** Default star threshold as a share of total stars (rounded to tens). */
@@ -16,6 +17,18 @@ export interface Scenario {
 }
 
 export const SCENARIOS: Scenario[] = [
+  {
+    id: 'earth',
+    name: 'World War — Earth (100 players)',
+    description: 'The real world: 100 nations on accurate continents (Natural Earth geography).',
+    mapSize: 'world', geography: 'earth', nations: 100, speed: 'extended', starShare: 0.3, coalitionShare: 0.6,
+  },
+  {
+    id: 'earth-small',
+    name: 'Earth — Great Powers',
+    description: '24 nations on the real-world map.',
+    mapSize: 'large', geography: 'earth', nations: 24, speed: 'standard', starShare: 0.4, coalitionShare: 0.65,
+  },
   {
     id: 'world',
     name: 'World War (100 players)',
@@ -65,6 +78,7 @@ export const DEFAULT_FEATURES: Features = {
   insurgency: true,
   market: true,
   implicitTransports: true,
+  secretWeapons: true,
 };
 
 export function roundStars(v: number): number {

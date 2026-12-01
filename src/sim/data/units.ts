@@ -70,6 +70,16 @@ export interface UnitDef {
   supply?: boolean;
   /** Towed guns move slower than self-propelled variants. */
   towed?: boolean;
+  /** Hidden from enemies in these terrains (or on any land) unless a scout reveals it. */
+  stealthTerrain?: Terrain[] | 'land';
+  /** Scout: reveals terrain-stealthed units (and bunkered army composition) within its detection radius. */
+  revealsStealth?: boolean;
+  /** Ignores enemy terrain and fortification protection entirely. */
+  ignoresDefense?: boolean;
+  /** One-use guided weapon launched from any friendly province (no airfield needed). */
+  missile?: { interceptable: boolean };
+  /** Explosion on arrival: damages friend and foe alike within the radius. */
+  warhead?: { radius: number; damage: number; infra: number; morale: number; nuclear?: boolean };
   description: string;
 }
 
@@ -92,7 +102,7 @@ const RAW: Record<UnitType, Base> = {
   militia: {
     name: 'Militia', short: 'MIL', category: 'infantry', domain: 'land', cls: 'soft', role: 'Cheap defensive manpower', weakness: 'Low mobility and firepower',
     hp: 30, speed: 12, detection: 40, attack: T(5, 2, 1), defense: T(8, 3, 1.5, 1), cost: C(60, 60, 70, 0, 0, 0), time: 50,
-    facility: 'barracks', facilityLevel: 1, maxLevel: 3, description: 'Cheap garrison troops raised quickly in any city with barracks.',
+    facility: 'barracks', facilityLevel: 1, maxLevel: 3, stealthTerrain: ['forest', 'hills', 'mountains', 'urban', 'jungle'], description: 'Cheap garrison troops raised quickly in any city with barracks.',
   },
   infantry: {
     name: 'Infantry', short: 'INF', category: 'infantry', domain: 'land', cls: 'soft', role: 'General capture, urban defence', weakness: 'Armour in open ground',
@@ -102,7 +112,7 @@ const RAW: Record<UnitType, Base> = {
   motorized: {
     name: 'Motorized Infantry', short: 'MOT', category: 'infantry', domain: 'land', cls: 'soft', role: 'Fast unarmoured capture', weakness: 'Armour, air attack',
     hp: 45, speed: 24, detection: 50, attack: T(9, 4, 1.5), defense: T(10, 5, 2, 1), cost: C(160, 80, 100, 60, 40, 20), time: 120,
-    facility: 'barracks', facilityLevel: 2, day: 1, prereq: ['infantry'], description: 'Truck-borne infantry that keeps pace with tanks.',
+    facility: 'barracks', facilityLevel: 2, day: 1, prereq: ['infantry'], revealsStealth: true, description: 'Truck-borne infantry that keeps pace with tanks.',
   },
   mechanized: {
     name: 'Mechanized Infantry', short: 'MEC', category: 'infantry', domain: 'land', cls: 'light', role: 'Protected mobile infantry', weakness: 'Anti-armour',
@@ -112,12 +122,12 @@ const RAW: Record<UnitType, Base> = {
   commando: {
     name: 'Commandos', short: 'CDO', category: 'infantry', domain: 'land', cls: 'soft', role: 'Specialised infantry combat', weakness: 'Cost, limited numbers',
     hp: 45, speed: 16, detection: 60, attack: T(14, 6, 2.5), defense: T(12, 6, 2.5, 1), cost: C(220, 80, 80, 40, 0, 40), time: 150,
-    facility: 'barracks', facilityLevel: 3, day: 5, prereq: ['infantry'], terrain: ROUGH, description: 'Elite raiders that excel in forests, jungles, hills, mountains and cities.',
+    facility: 'barracks', facilityLevel: 3, day: 5, prereq: ['infantry'], terrain: ROUGH, stealthTerrain: 'land', ignoresDefense: true, description: 'Elite raiders that excel in forests, jungles, hills, mountains and cities.',
   },
   paratrooper: {
     name: 'Paratroopers', short: 'PAR', category: 'infantry', domain: 'land', cls: 'soft', role: 'Airborne capture', weakness: 'Interception, isolation',
     hp: 38, speed: 14, detection: 50, attack: T(9, 4, 1.5), defense: T(9, 4, 1.5, 1), cost: C(180, 80, 80, 30, 20, 30), time: 130,
-    facility: 'barracks', facilityLevel: 2, day: 4, prereq: ['infantry'], airborne: true, description: 'Dropped by transport aircraft into a province within range.',
+    facility: 'barracks', facilityLevel: 2, day: 4, prereq: ['infantry'], airborne: true, stealthTerrain: ['forest', 'jungle'], airRange: 320, description: 'Dropped by transport aircraft into a province within range.',
   },
   marine: {
     name: 'Marines', short: 'MAR', category: 'infantry', domain: 'land', cls: 'soft', role: 'Amphibious capture', weakness: 'Heavy armour',
@@ -133,7 +143,7 @@ const RAW: Record<UnitType, Base> = {
   armoredCar: {
     name: 'Armored Car', short: 'ARC', category: 'armor', domain: 'land', cls: 'light', role: 'Fast scouting', weakness: 'Heavy armour',
     hp: 40, speed: 30, detection: 70, attack: T(8, 4, 1), defense: T(6, 4, 1.5, 0.5), cost: C(150, 0, 40, 80, 40, 20), time: 100,
-    facility: 'tankFactory', facilityLevel: 1, maxLevel: 4, description: 'Fast reconnaissance vehicle with long sight range.',
+    facility: 'tankFactory', facilityLevel: 1, maxLevel: 4, revealsStealth: true, description: 'Fast reconnaissance vehicle with long sight range.',
   },
   lightTank: {
     name: 'Light Tank', short: 'LTK', category: 'armor', domain: 'land', cls: 'light', role: 'Fast armoured attack', weakness: 'Anti-tank, heavy armour',
@@ -163,7 +173,7 @@ const RAW: Record<UnitType, Base> = {
   reconTank: {
     name: 'Reconnaissance Tank', short: 'RTK', category: 'armor', domain: 'land', cls: 'light', role: 'Armoured scouting', weakness: 'Heavy armour',
     hp: 45, speed: 30, detection: 85, attack: T(9, 6, 2), defense: T(7, 6, 2, 0.5), protection: 0.05, cost: C(200, 0, 40, 120, 60, 40), time: 150,
-    facility: 'tankFactory', facilityLevel: 2, day: 3, prereq: ['armoredCar'], description: 'Fast armoured scout with very long sight.',
+    facility: 'tankFactory', facilityLevel: 2, day: 3, prereq: ['armoredCar'], revealsStealth: true, description: 'Fast armoured scout with very long sight.',
   },
   amphibiousTank: {
     name: 'Amphibious Tank', short: 'ATK', category: 'armor', domain: 'land', cls: 'light', role: 'Landing support', weakness: 'Limited armour',
@@ -204,7 +214,7 @@ const RAW: Record<UnitType, Base> = {
   antiTankGun: {
     name: 'Anti-Tank Gun', short: 'ATG', category: 'support', domain: 'land', cls: 'soft', role: 'Defensive anti-armour', weakness: 'Weak against infantry',
     hp: 30, speed: 12, detection: 40, attack: T(3, 14, 20), defense: T(4, 16, 22), cost: C(120, 0, 60, 80, 0, 10), time: 90,
-    facility: 'ordnanceFactory', facilityLevel: 1, towed: true, description: 'Towed guns that defend well against armour.',
+    facility: 'ordnanceFactory', facilityLevel: 1, towed: true, stealthTerrain: ['forest', 'hills', 'urban', 'jungle'], description: 'Towed guns that defend well against armour.',
   },
   mobileAntiTank: {
     name: 'Mobile Anti-Tank Gun', short: 'MAT', category: 'support', domain: 'land', cls: 'light', role: 'Mobile anti-armour support', weakness: 'Cost and protection',
@@ -229,7 +239,7 @@ const RAW: Record<UnitType, Base> = {
   reconUnit: {
     name: 'Reconnaissance Unit', short: 'REC', category: 'support', domain: 'land', cls: 'soft', role: 'Detection and scouting', weakness: 'Low attack',
     hp: 30, speed: 26, detection: 80, attack: T(4, 1, 0.5), defense: T(4, 2, 1), cost: C(110, 40, 50, 30, 20, 10), time: 80,
-    facility: 'ordnanceFactory', facilityLevel: 1, maxLevel: 3, description: 'Motorcycle scouts with long sight range.',
+    facility: 'ordnanceFactory', facilityLevel: 1, maxLevel: 3, revealsStealth: true, description: 'Motorcycle scouts with long sight range.',
   },
   supplyUnit: {
     name: 'Supply Unit', short: 'SUP', category: 'support', domain: 'land', cls: 'soft', role: 'Logistical support', weakness: 'Vulnerable, non-frontline',
@@ -240,12 +250,12 @@ const RAW: Record<UnitType, Base> = {
   fighter: {
     name: 'Fighter', short: 'FTR', category: 'air', domain: 'air', cls: 'air', role: 'Air superiority and interception', weakness: 'Ground targets',
     hp: 35, speed: 160, detection: 70, airRange: 300, attack: T(1, 0, 0, 20), defense: T(0, 0, 0, 16), cost: C(220, 0, 30, 120, 90, 40), time: 180,
-    facility: 'aircraftFactory', facilityLevel: 1, carrierCapable: true, description: 'Patrols and intercepts to shoot down enemy aircraft.',
+    facility: 'aircraftFactory', facilityLevel: 1, carrierCapable: true, revealsStealth: true, description: 'Patrols and intercepts to shoot down enemy aircraft.',
   },
   heavyFighter: {
     name: 'Heavy Fighter', short: 'HFT', category: 'air', domain: 'air', cls: 'air', role: 'Longer-range air combat; less agile', weakness: 'Agile fighters',
     hp: 45, speed: 150, detection: 70, airRange: 420, attack: T(4, 2, 1, 16), defense: T(0, 0, 0, 14), cost: C(280, 0, 40, 160, 110, 60), time: 210,
-    facility: 'aircraftFactory', facilityLevel: 2, day: 4, prereq: ['fighter'], description: 'Twin-engine escort fighter with long range.',
+    facility: 'aircraftFactory', facilityLevel: 2, day: 4, prereq: ['fighter'], revealsStealth: true, description: 'Twin-engine escort fighter with long range.',
   },
   attackAircraft: {
     name: 'Attack Aircraft', short: 'ATA', category: 'air', domain: 'air', cls: 'air', role: 'Damage armoured ground targets', weakness: 'Fighters, AA',
@@ -270,7 +280,7 @@ const RAW: Record<UnitType, Base> = {
   reconAircraft: {
     name: 'Reconnaissance Aircraft', short: 'RCA', category: 'air', domain: 'air', cls: 'air', role: 'Reveal hostile forces', weakness: 'Fighters',
     hp: 25, speed: 180, detection: 140, airRange: 450, attack: T(0, 0, 0), defense: T(0, 0, 0, 3), cost: C(180, 0, 20, 80, 80, 40), time: 150,
-    facility: 'aircraftFactory', facilityLevel: 1, maxLevel: 3, carrierCapable: true, description: 'Patrols reveal a wide area around them.',
+    facility: 'aircraftFactory', facilityLevel: 1, maxLevel: 3, carrierCapable: true, revealsStealth: true, description: 'Patrols reveal a wide area around them.',
   },
   transportAircraft: {
     name: 'Transport Aircraft', short: 'TRA', category: 'air', domain: 'air', cls: 'air', role: 'Carry airborne infantry', weakness: 'Defenceless',
@@ -280,7 +290,7 @@ const RAW: Record<UnitType, Base> = {
   jetFighter: {
     name: 'Jet Fighter', short: 'JET', category: 'air', domain: 'air', cls: 'air', role: 'Late-war air superiority', weakness: 'Cost, range',
     hp: 45, speed: 240, detection: 70, airRange: 260, attack: T(2, 1, 0, 30), defense: T(0, 0, 0, 26), cost: C(380, 0, 30, 180, 160, 120), time: 260,
-    facility: 'aircraftFactory', facilityLevel: 3, day: 14, prereq: ['heavyFighter'], description: 'Very fast interceptor that outclasses propeller fighters.',
+    facility: 'aircraftFactory', facilityLevel: 3, day: 14, prereq: ['heavyFighter'], revealsStealth: true, description: 'Very fast interceptor that outclasses propeller fighters.',
   },
   // ------------------------------------------------------------------- naval
   patrolBoat: {
@@ -338,6 +348,49 @@ const RAW: Record<UnitType, Base> = {
     hp: 80, speed: 34, detection: 45, attack: T(0, 0, 0), defense: T(0, 0, 0, 2, 2), transportCapacity: 8, cost: C(260, 0, 40, 200, 80, 30), time: 180,
     facility: 'shipyard', facilityLevel: 1, maxLevel: 3, description: 'Carries up to eight land units. Cargo is lost if the transports sink.',
   },
+  // ---------------------------------------------------------- special armour
+  flameTank: {
+    name: 'Flame Tank', short: 'FLM', category: 'armor', domain: 'land', cls: 'heavy', role: 'Burning out fortified infantry', weakness: 'Anti-tank, short range',
+    hp: 70, speed: 18, detection: 40, attack: T(20, 8, 4), defense: T(10, 8, 6, 0.5), protection: 0.1, ignoresDefense: true, cost: C(300, 0, 40, 220, 120, 40), time: 200,
+    facility: 'tankFactory', facilityLevel: 3, day: 7, prereq: ['mediumTank'], maxLevel: 4, description: 'Flamethrower tank that ignores terrain and fortification protection.',
+  },
+  // --------------------------------------------------------- secret weapons
+  railroadGun: {
+    name: 'Railroad Gun', short: 'RRG', category: 'support', domain: 'land', cls: 'heavy', role: 'Extreme-range bombardment', weakness: 'Immobile off the rails, aircraft',
+    hp: 80, speed: 6, detection: 50, range: 120, attack: T(24, 14, 10, 0, 10), defense: T(2, 1, 1), protection: 0.1, ignoresFort: 0.5, infraDamage: 10, cost: C(700, 0, 120, 500, 100, 200), time: 420,
+    facility: 'secretLab', facilityLevel: 1, day: 10, prereq: ['heavyArtillery'], maxLevel: 3, description: 'Super-heavy gun with the longest range on land; very slow.',
+  },
+  rocketFighter: {
+    name: 'Rocket Fighter', short: 'RFT', category: 'air', domain: 'air', cls: 'air', role: 'Point-defence interception', weakness: 'Very short range',
+    hp: 40, speed: 320, detection: 70, airRange: 160, attack: T(1, 0, 0, 34), defense: T(0, 0, 0, 28), revealsStealth: true, cost: C(420, 0, 20, 160, 220, 140), time: 260,
+    facility: 'secretLab', facilityLevel: 1, day: 12, prereq: ['fighter'], maxLevel: 3, description: 'Rocket-powered interceptor: extremely fast and deadly to bombers, but very short-ranged.',
+  },
+  flyingBomb: {
+    name: 'Flying Bomb', short: 'FB', category: 'air', domain: 'air', cls: 'air', role: 'One-use area strike', weakness: 'Can be shot down by AA and fighters',
+    hp: 20, speed: 220, detection: 20, airRange: 400, attack: T(0, 0, 0), defense: T(0, 0, 0), missile: { interceptable: true }, warhead: { radius: 22, damage: 0.35, infra: 40, morale: 5 },
+    cost: C(350, 0, 0, 120, 120, 120), time: 200, facility: 'secretLab', facilityLevel: 1, day: 8, maxLevel: 3,
+    description: 'Pulse-jet cruise missile. Cannot be aborted; damages every unit near the impact, friend or foe. AA can shoot it down.',
+  },
+  rocket: {
+    name: 'Rocket', short: 'RKT', category: 'air', domain: 'air', cls: 'air', role: 'Unstoppable one-use strike', weakness: 'Cost',
+    hp: 20, speed: 600, detection: 20, airRange: 700, attack: T(0, 0, 0), defense: T(0, 0, 0), missile: { interceptable: false }, warhead: { radius: 22, damage: 0.45, infra: 60, morale: 8 },
+    cost: C(700, 0, 0, 200, 200, 250), time: 300, facility: 'secretLab', facilityLevel: 2, day: 12, prereq: ['flyingBomb'], maxLevel: 3,
+    description: 'Ballistic rocket that cannot be shot down or aborted; damages friend and foe near the impact.',
+  },
+  nuclearBomber: {
+    name: 'Nuclear Bomber', short: 'NUB', category: 'air', domain: 'air', cls: 'air', role: 'Nuclear strike', weakness: 'Can be intercepted',
+    hp: 80, speed: 130, detection: 50, airRange: 600, attack: T(0, 0, 0), defense: T(0, 0, 0, 6), ignoresDefense: true,
+    warhead: { radius: 60, damage: 0.85, infra: 400, morale: 40, nuclear: true }, cost: C(3000, 0, 100, 600, 600, 1200), time: 720,
+    facility: 'secretLab', facilityLevel: 3, day: 16, prereq: ['stratBomber', 'rocket'], maxLevel: 1,
+    description: 'Delivers an atomic bomb: devastates every unit and building in a huge radius, friend or foe. Single use.',
+  },
+  nuclearRocket: {
+    name: 'Nuclear Rocket', short: 'NUR', category: 'air', domain: 'air', cls: 'air', role: 'Unstoppable nuclear strike', weakness: 'Extreme cost',
+    hp: 20, speed: 600, detection: 20, airRange: 900, attack: T(0, 0, 0), defense: T(0, 0, 0), missile: { interceptable: false }, ignoresDefense: true,
+    warhead: { radius: 60, damage: 0.85, infra: 400, morale: 40, nuclear: true }, cost: C(4500, 0, 0, 800, 800, 1800), time: 900,
+    facility: 'secretLab', facilityLevel: 3, day: 20, prereq: ['nuclearBomber'], maxLevel: 1,
+    description: 'Nuclear warhead on a ballistic rocket: cannot be shot down or aborted.',
+  },
 };
 
 /** Units every nation knows at the start (level 1). */
@@ -345,6 +398,7 @@ export const STARTING_TECH: UnitType[] = [
   'militia', 'infantry', 'armoredCar', 'lightTank', 'fieldArtillery', 'antiTankGun', 'aaGun', 'engineers', 'reconUnit', 'supplyUnit',
   'fighter', 'reconAircraft', 'patrolBoat', 'destroyer', 'troopTransport',
 ];
+
 
 const CAPTURE: UnitCategory[] = ['infantry', 'armor'];
 

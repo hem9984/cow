@@ -24,9 +24,10 @@ export const RES_ICON: Record<ResKey, string> = {
   goods: '⚙',
 };
 
-export type MapLayer = 'political' | 'terrain' | 'resources' | 'diplomacy' | 'infrastructure' | 'intelligence' | 'air' | 'naval';
+export type MapLayer = 'political' | 'continents' | 'terrain' | 'resources' | 'diplomacy' | 'infrastructure' | 'intelligence' | 'air' | 'naval';
 export const LAYERS: [MapLayer, string][] = [
   ['political', 'Political'],
+  ['continents', 'Continents'],
   ['terrain', 'Terrain'],
   ['resources', 'Resources'],
   ['diplomacy', 'Diplomacy'],

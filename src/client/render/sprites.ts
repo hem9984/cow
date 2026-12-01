@@ -25,7 +25,9 @@ export type SilhouetteId =
   | 'capitalShip'
   | 'carrier'
   | 'submarine'
-  | 'cargoShip';
+  | 'cargoShip'
+  | 'missile'
+  | 'railGun';
 
 export const SILHOUETTE_OF: Record<UnitType, SilhouetteId> = {
   militia: 'soldier', infantry: 'soldier', motorized: 'truck', mechanized: 'lightTank', commando: 'soldier', paratrooper: 'soldier', marine: 'soldier', mountainInfantry: 'soldier',
@@ -35,6 +37,7 @@ export const SILHOUETTE_OF: Record<UnitType, SilhouetteId> = {
   fighter: 'fighter', heavyFighter: 'fighter', attackAircraft: 'fighter', tacBomber: 'bomber', stratBomber: 'heavyBomber', navalBomber: 'bomber', reconAircraft: 'fighter', transportAircraft: 'bomber', jetFighter: 'jet',
   patrolBoat: 'smallShip', destroyer: 'warship', lightCruiser: 'warship', heavyCruiser: 'capitalShip', battlecruiser: 'capitalShip', battleship: 'capitalShip', submarine: 'submarine', longRangeSub: 'submarine',
   carrier: 'carrier', escortCarrier: 'carrier', troopTransport: 'cargoShip',
+  flameTank: 'mediumTank', railroadGun: 'railGun', rocketFighter: 'jet', flyingBomb: 'missile', rocket: 'missile', nuclearBomber: 'heavyBomber', nuclearRocket: 'missile',
 };
 
 function dominantType(a: Army): UnitType {
@@ -200,6 +203,17 @@ export function drawSilhouetteId(ctx: CanvasRenderingContext2D, id: SilhouetteId
       P([2, 7.5, 16, 7.5, 18.5, 8.5, 16, 9.5, 2, 9.5, 1, 8.5]);
       P([8, 5.5, 11, 5.5, 11.5, 7.5, 7.5, 7.5]);
       L(9.5, 5.5, 9.5, 3.5, 0.5);
+      break;
+    case 'missile':
+      P([2, 5.3, 15, 5.3, 19, 6, 15, 6.7, 2, 6.7]);
+      P([3, 5.3, 1, 3, 3.5, 3, 5, 5.3]);
+      P([3, 6.7, 1, 9, 3.5, 9, 5, 6.7]);
+      break;
+    case 'railGun':
+      P([1, 8, 19, 8, 19, 9.2, 1, 9.2]);
+      for (const x of [3, 7, 13, 17]) C(x, 10, 1.1);
+      P([4, 5.5, 14, 5.5, 14, 8, 4, 8]);
+      L(12, 6, 19.8, 1.5, 1.4);
       break;
     case 'cargoShip':
       P([1.5, 7, 18.5, 7, 17, 9.8, 3, 9.8]);

@@ -7,6 +7,8 @@ import type { Army, Command, CommandResult, GameEvent } from '../sim/types';
 import { RES_KEYS } from '../sim/types';
 import { isAtWar, nationStars, totalStars } from '../sim/util';
 import { findPath, pathTime } from '../sim/path';
+import { roadPoint } from '../sim/mapgen';
+import { CONTINENT_COLORS } from './render/renderer';
 import { clear, fmt, fmtSigned, h, hasFocusWithin } from './dom';
 import { MapRenderer } from './render/renderer';
 import type { GameSession } from './session';
@@ -588,6 +590,9 @@ export class GameApp implements UICtx {
       case 'diplomacy':
         parts.push(row('background:#4f9a52', 'You'), row('background:#4a86c8', 'Coalition'), row('background:#b8433a', 'War'), row('background:#c8a83a', 'Non-aggression'), row('background:#7fae9c', 'Passage granted'), row('background:#8d8b80', 'Peace'));
         break;
+      case 'continents':
+        this.session.state.map.continents.forEach((n, i) => parts.push(row(`background:${CONTINENT_COLORS[i % CONTINENT_COLORS.length]}`, n)));
+        break;
       case 'resources':
         parts.push(row('background:#b9c56b', 'Food'), row('background:#8d94a1', 'Steel'), row('background:#4a4440', 'Oil'), row('background:#c4904e', 'Industrial goods'));
         break;
@@ -915,7 +920,14 @@ export class GameApp implements UICtx {
     const path = findPath(s, lead, target, 12000, from);
     if (!path || !path.length) return null;
     const start: [number, number] = waypoint && from !== lead.cell ? [s.map.cells[from].x, s.map.cells[from].y] : [lead.x, lead.y];
-    const pts: [number, number][] = [start, ...path.map((c) => [s.map.cells[c].x, s.map.cells[c].y] as [number, number])];
+    // Sample the curved roads so the preview follows them.
+    const pts: [number, number][] = [start];
+    let prev = from;
+    for (const c of path) {
+      if (s.map.cells[prev].links.includes(c)) for (let k = 1; k <= 6; k++) pts.push(roadPoint(s.map, prev, c, k / 6));
+      else pts.push([s.map.cells[c].x, s.map.cells[c].y]);
+      prev = c;
+    }
     const base = waypoint ? pathTime(s, lead, lead.path) : 0;
     return { points: pts, eta: durationText(base + pathTime(s, { ...lead, x: start[0], y: start[1], cell: from, delay: 0 }, path), this.session.tps), attack };
   }
