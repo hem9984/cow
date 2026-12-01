@@ -172,6 +172,7 @@ export class GameApp implements UICtx {
       economy: 'Economy',
       trade: 'Trade offer',
       menu: 'Menu',
+      gameover: 'Game over',
     };
     this.closeModal();
     const body = h('div', { class: 'body' });
