@@ -1,8 +1,9 @@
 import { applyCommand } from '../sim/commands';
-import { GAME_DAY } from '../sim/constants';
+import { GAME_DAY, SPEED_TPS, STATE_VERSION } from '../sim/constants';
 import { deserializeState, serializeState } from '../sim/setup';
 import { step, touchPlayer } from '../sim/tick';
 import type { Army, Command, CommandResult, GameState, MapData } from '../sim/types';
+import { decodeBits } from '../sim/util';
 import { applySnapshot, type Snapshot } from '../sim/view';
 import { armyVisible, computeVision, viewers } from '../sim/vision';
 
@@ -11,21 +12,26 @@ export interface GameSession {
   state: GameState;
   me: number;
   visible: Uint8Array;
+  /** Cells this nation has ever seen. */
+  explored: Uint8Array;
+  /** Speed multiplier relative to the match's speed preset (local only). */
   speed: number;
   paused: boolean;
+  /** Simulation ticks per real second right now. */
+  readonly tps: number;
   send(cmd: Command): Promise<CommandResult>;
   isArmyVisible(a: Army): boolean;
   setSpeed(speed: number): void;
   setPaused(p: boolean): void;
   onUpdate: (() => void) | null;
-  /** Called with an error string when the connection drops (remote only). */
+  /** Called with a status string when the connection state changes (remote only). */
   onStatus: ((status: string) => void) | null;
   save(): void;
   dispose(): void;
 }
 
-export const SAVE_KEY = 'ironfront24.save';
-export const SAVE_META_KEY = 'ironfront24.saveMeta';
+export const SAVE_KEY = 'ironfront24.save.v2';
+export const SAVE_META_KEY = 'ironfront24.saveMeta.v2';
 
 export interface SaveMeta {
   name: string;
@@ -34,9 +40,17 @@ export interface SaveMeta {
   savedAt: number;
 }
 
+let cidCounter = 0;
+/** Unique command id so retries are never applied twice. */
+export function newCid(): string {
+  cidCounter = (cidCounter + 1) % 1e9;
+  return `${Date.now().toString(36)}-${Math.floor(Math.random() * 1e9).toString(36)}-${cidCounter}`;
+}
+
 export class LocalSession implements GameSession {
   readonly local = true;
   visible: Uint8Array;
+  explored: Uint8Array;
   speed = 1;
   paused = false;
   onUpdate: (() => void) | null = null;
@@ -49,16 +63,27 @@ export class LocalSession implements GameSession {
   private ownSet = new Set<number>();
   private onHide = () => this.save();
 
-  constructor(public state: GameState, public me: number) {
+  constructor(
+    public state: GameState,
+    public me: number,
+  ) {
     this.visible = computeVision(state, me);
+    this.explored = new Uint8Array(state.map.cells.length);
     this.refreshVision();
     this.timer = window.setInterval(() => this.loop(), 100);
     window.addEventListener('pagehide', this.onHide);
     document.addEventListener('visibilitychange', this.onHide);
   }
 
+  get tps(): number {
+    return (SPEED_TPS[this.state.settings.speed] ?? 1) * this.speed;
+  }
+
   private refreshVision(): void {
     this.visible = computeVision(this.state, this.me);
+    const nat = this.state.nations[this.me];
+    this.explored = nat ? decodeBits(nat.explored, this.state.map.cells.length) : new Uint8Array(this.state.map.cells.length).fill(1);
+    for (let i = 0; i < this.visible.length; i++) if (this.visible[i]) this.explored[i] = 1;
     this.ownSet = new Set(viewers(this.state, this.me));
     this.visibleArmies.clear();
     for (const a of this.state.armies) if (armyVisible(this.state, this.me, a, this.visible, this.ownSet)) this.visibleArmies.add(a.id);
@@ -69,10 +94,10 @@ export class LocalSession implements GameSession {
     const dt = Math.min(1, (now - this.last) / 1000);
     this.last = now;
     if (!this.paused && !this.state.over) {
-      this.acc += dt * this.speed;
+      this.acc += dt * this.tps;
       let n = Math.floor(this.acc);
       this.acc -= n;
-      n = Math.min(n, 64);
+      n = Math.min(n, 96);
       for (let i = 0; i < n; i++) {
         step(this.state);
         if (this.state.over) break;
@@ -85,7 +110,7 @@ export class LocalSession implements GameSession {
   }
 
   async send(cmd: Command): Promise<CommandResult> {
-    const r = applyCommand(this.state, this.me, cmd);
+    const r = applyCommand(this.state, this.me, { ...cmd, cid: cmd.cid ?? newCid() });
     touchPlayer(this.state, this.me);
     this.refreshVision();
     this.onUpdate?.();
@@ -117,7 +142,7 @@ export class LocalSession implements GameSession {
       localStorage.setItem(SAVE_META_KEY, JSON.stringify(meta));
       this.lastSave = Date.now();
     } catch {
-      // storage full or unavailable: ignore, autosave is best-effort
+      // storage full or unavailable: autosave is best-effort
     }
   }
 
@@ -165,19 +190,27 @@ export interface ServerHello {
   gameId: string;
   nation: number;
   token: string;
+  tps: number;
   map: MapData;
   snapshot: Snapshot;
+}
+
+interface Pending {
+  cmd: Command;
+  resolve: (r: CommandResult) => void;
+  sentAt: number;
 }
 
 export class RemoteSession implements GameSession {
   readonly local = false;
   visible: Uint8Array;
+  explored: Uint8Array;
   speed = 1;
   paused = false;
+  tps = 1;
   onUpdate: (() => void) | null = null;
   onStatus: ((status: string) => void) | null = null;
-  private pending = new Map<number, (r: CommandResult) => void>();
-  private seq = 1;
+  private pending = new Map<string, Pending>();
   private closed = false;
   private retry = 0;
 
@@ -185,9 +218,10 @@ export class RemoteSession implements GameSession {
     private ws: WebSocket,
     public state: GameState,
     public me: number,
-    private reconnect: () => Promise<{ ws: WebSocket; snapshot: Snapshot }>,
+    private reconnect: () => Promise<{ ws: WebSocket; snapshot: Snapshot; tps: number }>,
   ) {
     this.visible = new Uint8Array(state.map.cells.length);
+    this.explored = new Uint8Array(state.map.cells.length);
     this.attach(ws);
   }
 
@@ -197,8 +231,6 @@ export class RemoteSession implements GameSession {
     ws.onclose = () => {
       if (this.closed || ws !== this.ws) return;
       this.onStatus?.('Connection lost — reconnecting…');
-      for (const r of this.pending.values()) r({ ok: false, error: 'Disconnected' });
-      this.pending.clear();
       this.scheduleReconnect();
     };
   }
@@ -208,16 +240,19 @@ export class RemoteSession implements GameSession {
     window.setTimeout(() => {
       if (this.closed) return;
       this.reconnect().then(
-        ({ ws: nws, snapshot }) => {
+        ({ ws: nws, snapshot, tps }) => {
           if (this.closed) {
             nws.close();
             return;
           }
           this.retry = 0;
+          this.tps = tps;
           this.onStatus?.('');
           // The server starts a fresh delta cache on join, so apply its full snapshot.
-          this.visible = applySnapshot(this.state, { ...snapshot, full: true });
+          this.absorb({ ...snapshot, full: true });
           this.attach(nws);
+          // Re-send commands that never got an answer; the server de-duplicates by cid.
+          for (const [cid, p] of this.pending) this.ws.send(JSON.stringify({ type: 'command', seq: cid, command: p.cmd }));
           this.onUpdate?.();
         },
         (e: Error) => {
@@ -234,8 +269,16 @@ export class RemoteSession implements GameSession {
     }, delay);
   }
 
-  applyInitial(snap: Snapshot): void {
+  private absorb(snap: Snapshot): void {
     this.visible = applySnapshot(this.state, snap);
+    const nat = this.state.nations[this.me];
+    if (nat?.explored) this.explored = decodeBits(nat.explored, this.state.map.cells.length);
+    for (let i = 0; i < this.visible.length; i++) if (this.visible[i]) this.explored[i] = 1;
+  }
+
+  applyInitial(snap: Snapshot, tps: number): void {
+    this.tps = tps;
+    this.absorb(snap);
   }
 
   private handle(data: unknown): void {
@@ -246,35 +289,32 @@ export class RemoteSession implements GameSession {
       return;
     }
     if (msg.type === 'state') {
-      this.visible = applySnapshot(this.state, msg.snapshot as Snapshot);
+      this.absorb(msg.snapshot as Snapshot);
       this.onUpdate?.();
     } else if (msg.type === 'result') {
-      const cb = this.pending.get(msg.seq as number);
-      if (cb) {
-        this.pending.delete(msg.seq as number);
-        cb(msg.result as CommandResult);
+      const p = this.pending.get(String(msg.seq));
+      if (p) {
+        this.pending.delete(String(msg.seq));
+        p.resolve(msg.result as CommandResult);
       }
-    } else if (msg.type === 'joined') {
-      const hello = msg as unknown as ServerHello;
-      this.visible = applySnapshot(this.state, hello.snapshot);
-      this.onUpdate?.();
     } else if (msg.type === 'error') {
       this.onStatus?.(String(msg.message ?? 'Server error'));
+      window.setTimeout(() => this.onStatus?.(''), 4000);
     }
   }
 
   send(cmd: Command): Promise<CommandResult> {
-    if (this.ws.readyState !== WebSocket.OPEN) return Promise.resolve({ ok: false, error: 'Not connected' });
-    const seq = this.seq++;
+    const cid = cmd.cid ?? newCid();
+    const full = { ...cmd, cid, v: STATE_VERSION };
     return new Promise((resolve) => {
-      this.pending.set(seq, resolve);
-      this.ws.send(JSON.stringify({ type: 'command', seq, command: cmd }));
+      this.pending.set(cid, { cmd: full, resolve, sentAt: Date.now() });
+      if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'command', seq: cid, command: full }));
       window.setTimeout(() => {
-        if (this.pending.has(seq)) {
-          this.pending.delete(seq);
-          resolve({ ok: false, error: 'Timed out' });
+        if (this.pending.has(cid)) {
+          this.pending.delete(cid);
+          resolve({ ok: false, code: 'timeout', error: 'No answer from the server — your order may still apply when the connection recovers' });
         }
-      }, 10000);
+      }, 15000);
     });
   }
 

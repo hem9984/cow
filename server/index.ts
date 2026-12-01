@@ -38,7 +38,7 @@ function corsHeaders(): Record<string, string> {
   return CORS_ORIGIN ? { 'access-control-allow-origin': CORS_ORIGIN, 'access-control-allow-headers': 'content-type', 'access-control-allow-methods': 'GET,POST,OPTIONS' } : {};
 }
 
-async function readBody(req: IncomingMessage, limit = 4096): Promise<unknown> {
+async function readBody(req: IncomingMessage, limit = 8192): Promise<unknown> {
   return new Promise((resolveBody, reject) => {
     let size = 0;
     const chunks: Buffer[] = [];
@@ -69,6 +69,23 @@ function clientIp(req: IncomingMessage): string {
   return req.socket.remoteAddress ?? '?';
 }
 
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? '';
+const ACTION_RATE = Number(process.env.ACTION_RATE ?? 30); // lobby actions per IP per minute
+const CREATE_RATE = Number(process.env.CREATE_RATE ?? 5); // games created per IP per hour
+
+// Per-IP limit for lobby actions (claims, starts).
+const actionLimits = new Map<string, { count: number; reset: number }>();
+function allowAction(ip: string): boolean {
+  const now = Date.now();
+  if (actionLimits.size > 10000) for (const [k, v] of actionLimits) if (v.reset < now) actionLimits.delete(k);
+  const e = actionLimits.get(ip);
+  if (!e || e.reset < now) {
+    actionLimits.set(ip, { count: 1, reset: now + 60_000 });
+    return true;
+  }
+  return ++e.count <= ACTION_RATE;
+}
+
 // Simple per-IP token bucket for game creation.
 const createLimits = new Map<string, { count: number; reset: number }>();
 function allowCreate(ip: string): boolean {
@@ -80,7 +97,7 @@ function allowCreate(ip: string): boolean {
     return true;
   }
   e.count++;
-  return e.count <= 5;
+  return e.count <= CREATE_RATE;
 }
 
 async function serveStatic(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -135,6 +152,10 @@ const server = createServer(async (req, res) => {
       return;
     }
     if (path === '/healthz') return send(res, 200, { ok: true, games: store.rooms.size });
+    if (path === '/metrics') {
+      if (ADMIN_TOKEN && req.headers.authorization !== `Bearer ${ADMIN_TOKEN}`) return send(res, 401, { error: 'Unauthorized' });
+      return send(res, 200, store.metrics());
+    }
     if (path === '/api/games' && req.method === 'GET') return send(res, 200, store.list());
     if (path === '/api/games' && req.method === 'POST') {
       if (!allowCreate(clientIp(req))) return send(res, 429, { error: 'Too many games created, try again later' });
@@ -149,11 +170,37 @@ const server = createServer(async (req, res) => {
       if ('error' in r) return send(res, 400, r);
       return send(res, 201, r);
     }
-    const m = path.match(/^\/api\/games\/([a-z0-9-]{1,40})(\/map)?$/);
-    if (m && req.method === 'GET') {
+    const m = path.match(/^\/api\/games\/([a-z0-9-]{1,40})(\/(map|claim|start|reports))?$/);
+    if (m) {
       const room = store.rooms.get(m[1]);
       if (!room) return send(res, 404, { error: 'Game not found' });
-      return send(res, 200, m[2] ? room.mapInfo() : room.info());
+      const sub = m[3];
+      if (req.method === 'GET' && !sub) return send(res, 200, room.info());
+      if (req.method === 'GET' && sub === 'map') return send(res, 200, room.mapInfo());
+      if (req.method === 'GET' && sub === 'reports') {
+        if (!ADMIN_TOKEN || req.headers.authorization !== `Bearer ${ADMIN_TOKEN}`) return send(res, 401, { error: 'Unauthorized' });
+        return send(res, 200, room.state.reports);
+      }
+      if (req.method === 'POST' && (sub === 'claim' || sub === 'start')) {
+        if (!allowAction(clientIp(req))) return send(res, 429, { error: 'Too many requests, slow down' });
+        let body: unknown;
+        try {
+          body = await readBody(req);
+        } catch (e) {
+          return send(res, 400, { error: (e as Error).message });
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return send(res, 400, { error: 'Invalid request' });
+        const b = body as Record<string, unknown>;
+        if (sub === 'claim') {
+          const r = room.claim(b);
+          return 'error' in r ? send(res, 409, r) : send(res, 201, r);
+        }
+        if (typeof b.hostToken !== 'string' || b.hostToken !== room.hostToken) return send(res, 403, { error: 'Only the host can start the match' });
+        if (room.status !== 'lobby') return send(res, 409, { error: 'The match has already started' });
+        room.start();
+        return send(res, 200, { ok: true });
+      }
+      return send(res, 405, { error: 'Method not allowed' });
     }
     if (path.startsWith('/api/')) return send(res, 404, { error: 'Not found' });
     if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -212,7 +259,7 @@ function onConnection(ws: WebSocket, req: IncomingMessage): void {
     }
     if (!msg || typeof msg !== 'object') return;
     if (!room) {
-      if (msg.type !== 'join' && msg.type !== 'rejoin' && msg.type !== 'spectate') return;
+      if (msg.type !== 'rejoin' && msg.type !== 'spectate') return;
       const r = store.rooms.get(String(msg.gameId));
       if (!r) {
         ws.send(JSON.stringify({ type: 'error', message: 'Game not found' }));
@@ -228,7 +275,10 @@ function onConnection(ws: WebSocket, req: IncomingMessage): void {
       log('info', 'client joined', { game: r.id, ip, nation: res.nation });
       return;
     }
-    if (msg.type === 'command') room.command(clientId, Number(msg.seq) || 0, msg.command);
+    if (msg.type === 'command') {
+      const seq = typeof msg.seq === 'string' ? msg.seq.slice(0, 80) : Number(msg.seq) || 0;
+      room.command(clientId, seq, msg.command);
+    }
   });
   ws.on('close', () => {
     clearInterval(ping);
@@ -247,6 +297,8 @@ async function shutdown(sig: string): Promise<void> {
   shuttingDown = true;
   log('info', `received ${sig}, saving games`);
   try {
+    for (const r of store.rooms.values()) if (r.status === 'running') r.checkpoint();
+    await store.flushLogs();
     await store.saveAll();
   } finally {
     process.exit(0);
