@@ -20,6 +20,7 @@ one game day lasts one real hour and a standard match is 24 game days. Play sing
 - **Air power** — patrols that intercept and strike, attack missions, relocation between airfields,
   strategic bombing of buildings, paratrooper air-drops and nuclear missiles.
 - **Research** with day-gated unit levels, research slots, and unit upgrades.
+- **Doctrines** — pick a nation-wide focus (mechanized, defensive, mass mobilization, industrial) for distinct bonuses.
 - **Morale & insurgency** — distance from capital, wars, shortages and occupation lower morale; unguarded
   low-morale provinces revolt. Losing your capital relocates the government.
 - **Diplomacy** — war, peace (with truce), right of way, shared intelligence, resource trades and coalitions of
