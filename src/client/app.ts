@@ -4,10 +4,11 @@ import { nationIncome, nationUpkeep } from '../sim/economy';
 import type { Army, Command, GameEvent } from '../sim/types';
 import { RES_KEYS } from '../sim/types';
 import { isAtWar } from '../sim/util';
+import { findPath, pathTime } from '../sim/path';
 import { clear, fmt, fmtSigned, h, hasFocusWithin } from './dom';
 import { MapRenderer } from './render/renderer';
 import type { GameSession } from './session';
-import { gameClock, RES_ICON, swatch, type UICtx } from './ui/common';
+import { durationText, gameClock, RES_ICON, swatch, type UICtx } from './ui/common';
 import { armyPanel, provincePanel } from './ui/panels';
 import {
   diplomacyWindow,
@@ -43,6 +44,9 @@ export class GameApp implements UICtx {
   private selectedCell = -1;
   private hoverCell = -1;
   private mouseWorld: [number, number] | null = null;
+  private box: [number, number, number, number] | null = null;
+  private preview: { points: [number, number][]; eta: string; attack: boolean } | null = null;
+  private previewKey = '';
   private targeting: { kind: string; armies: number[]; extra?: Record<string, unknown> } | null = null;
   private modal: { name: string; arg?: unknown; el: HTMLElement; body: HTMLElement } | null = null;
   private lastEventId = 0;
@@ -129,6 +133,8 @@ export class GameApp implements UICtx {
 
   selectArmies(ids: number[]): void {
     this.selectedArmies = new Set(ids);
+    this.preview = null;
+    this.previewKey = '';
     this.targeting = null;
     this.hint.textContent = '';
     this.refresh();
@@ -338,6 +344,8 @@ export class GameApp implements UICtx {
       hoverCell: this.hoverCell,
       targeting: this.targeting,
       mouseWorld: this.mouseWorld,
+      box: this.box,
+      preview: this.preview,
     });
     this.drawMinimap();
     const now = performance.now();
@@ -574,10 +582,14 @@ export class GameApp implements UICtx {
         const dx = e.clientX - prev.x;
         const dy = e.clientY - prev.y;
         if (Math.abs(e.clientX - down.x) + Math.abs(e.clientY - down.y) > 6) down.moved = true;
-        if (down.moved && down.button !== 2) this.renderer.cam.pan(dx, dy);
+        if (down.moved && down.shift && down.button === 0) {
+          const r0 = c.getBoundingClientRect();
+          this.box = [down.x - r0.left, down.y - r0.top, e.clientX - r0.left, e.clientY - r0.top];
+        } else if (down.moved && down.button !== 2) this.renderer.cam.pan(dx, dy);
       } else {
         const [wx, wy] = this.renderer.cam.toWorld(sx, sy);
         this.hoverCell = this.renderer.cellAt(this.session.state, wx, wy);
+        this.updatePreview(sx, sy);
       }
     });
     const end = (e: PointerEvent) => {
@@ -586,6 +598,11 @@ export class GameApp implements UICtx {
       if (!down) return;
       const d = down;
       down = null;
+      if (this.box) {
+        this.boxSelect(this.box);
+        this.box = null;
+        return;
+      }
       if (d.moved) return;
       const r = c.getBoundingClientRect();
       this.click(e.clientX - r.left, e.clientY - r.top, d.button === 2, d.shift);
@@ -596,6 +613,42 @@ export class GameApp implements UICtx {
       down = null;
     });
     c.addEventListener('pointerleave', () => (this.hoverCell = -1));
+  }
+
+  /** Select every own army whose marker lies inside the dragged rectangle. */
+  private boxSelect([x0, y0, x1, y1]: [number, number, number, number]): void {
+    const [ax, bx] = [Math.min(x0, x1), Math.max(x0, x1)];
+    const [ay, by] = [Math.min(y0, y1), Math.max(y0, y1)];
+    const ids = this.renderer.badges
+      .filter((b) => b.army.owner === this.session.me && this.session.me >= 0)
+      .filter((b) => b.x + b.w >= ax && b.x <= bx && b.y + b.h >= ay && b.y <= by)
+      .map((b) => b.army.id);
+    if (ids.length) this.selectArmies(ids);
+  }
+
+  /** Preview the road route (and ETA) the selected armies would take to the hovered province. */
+  private updatePreview(sx: number, sy: number): void {
+    const s = this.session.state;
+    const me = this.session.me;
+    const lead = [...this.selectedArmies].map((id) => s.armies.find((a) => a.id === id)).find((a) => a && a.owner === me && me >= 0 && a.domain !== 'air');
+    if (!lead || this.hoverCell < 0) {
+      this.preview = null;
+      this.previewKey = '';
+      return;
+    }
+    const enemy = this.renderer.armyAt(sx, sy);
+    const target = enemy && enemy.owner !== me && enemy.domain !== 'air' ? enemy.cell : this.hoverCell;
+    const key = `${lead.id}:${lead.cell}:${target}`;
+    if (key === this.previewKey) return;
+    this.previewKey = key;
+    const path = findPath(s, lead, target);
+    if (!path || !path.length) {
+      this.preview = null;
+      return;
+    }
+    const pts: [number, number][] = [[lead.x, lead.y], ...path.map((c) => [s.map.cells[c].x, s.map.cells[c].y] as [number, number])];
+    const attack = !!enemy && enemy.owner !== me;
+    this.preview = { points: pts, eta: durationText(pathTime(s, lead, path)), attack };
   }
 
   private click(sx: number, sy: number, right: boolean, shift: boolean): void {
@@ -627,6 +680,9 @@ export class GameApp implements UICtx {
   }
 
   private async executeTarget(t: { kind: string; armies: number[]; extra?: Record<string, unknown> }, army: Army | null, cell: number, wx: number, wy: number): Promise<void> {
+    // The order replaces the preview; the army's own route line takes over.
+    this.preview = null;
+    this.previewKey = `ordered:${t.armies.join(',')}:${cell}`;
     const s = this.session.state;
     const me = this.session.me;
     const enemy = army && (army.owner < 0 || isAtWar(s, me, army.owner)) ? army : null;

@@ -13,6 +13,8 @@ export interface RenderState {
   hoverCell: number;
   targeting: { kind: string; armies: number[] } | null;
   mouseWorld: [number, number] | null;
+  box?: [number, number, number, number] | null;
+  preview?: { points: [number, number][]; eta: string; attack: boolean } | null;
 }
 
 export interface BadgeHit {
@@ -64,6 +66,11 @@ export class MapRenderer {
   private bbox: Float32Array;
   private edges = new Map<number, [number, number, number, number]>();
   private coast = new Path2D();
+  /** Road network between neighbouring land provinces; troops march along these. */
+  private roads = new Path2D();
+  /** Shipping lanes between sea zones (and from coasts out to sea). */
+  private seaLanes = new Path2D();
+  private junctions = new Path2D();
   private borders = new Path2D();
   private borderSig = '';
   private colorCache = new Map<string, string>();
@@ -108,6 +115,19 @@ export class MapRenderer {
         if (!e) continue;
         this.coast.moveTo(e[0], e[1]);
         this.coast.lineTo(e[2], e[3]);
+      }
+    }
+    for (const c of map.cells) {
+      for (const nb of c.neighbors) {
+        if (nb < c.id) continue;
+        const o = map.cells[nb];
+        const path = c.land && o.land ? this.roads : this.seaLanes;
+        path.moveTo(c.x, c.y);
+        path.lineTo(o.x, o.y);
+      }
+      if (c.land && !c.isCity) {
+        this.junctions.moveTo(c.x + 2.2, c.y);
+        this.junctions.arc(c.x, c.y, 2.2, 0, Math.PI * 2);
       }
     }
   }
@@ -225,6 +245,26 @@ export class MapRenderer {
     ctx.strokeStyle = 'rgba(15,15,15,0.85)';
     ctx.stroke(this.borders);
 
+    // Roads and shipping lanes: units travel along these lines between province centres.
+    if (z > 0.35) {
+      ctx.lineCap = 'round';
+      ctx.setLineDash([4 / z, 5 / z]);
+      ctx.lineWidth = 1 / z;
+      ctx.strokeStyle = 'rgba(200,225,255,0.16)';
+      ctx.stroke(this.seaLanes);
+      ctx.setLineDash([]);
+      ctx.lineWidth = 3 / z;
+      ctx.strokeStyle = 'rgba(245,235,210,0.35)';
+      ctx.stroke(this.roads);
+      ctx.lineWidth = 1.4 / z;
+      ctx.strokeStyle = 'rgba(90,65,40,0.75)';
+      ctx.stroke(this.roads);
+      if (z > 0.7) {
+        ctx.fillStyle = 'rgba(90,65,40,0.85)';
+        ctx.fill(this.junctions);
+      }
+    }
+
     // Own territory highlight outline for selected / hover.
     if (rs.hoverCell >= 0 && cells[rs.hoverCell]) {
       ctx.lineWidth = 1.5 / z;
@@ -318,10 +358,42 @@ export class MapRenderer {
       ctx.fill();
     }
 
+    // Route preview for the selected army.
+    if (rs.preview) {
+      ctx.setLineDash([8 / z, 5 / z]);
+      ctx.lineWidth = 2.5 / z;
+      ctx.strokeStyle = rs.preview.attack ? 'rgba(255,90,70,0.95)' : 'rgba(255,224,102,0.95)';
+      ctx.beginPath();
+      rs.preview.points.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
     // Screen-space overlays.
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (rs.box) {
+      const [x0, y0, x1, y1] = rs.box;
+      ctx.fillStyle = 'rgba(255,224,102,0.12)';
+      ctx.strokeStyle = '#ffe066';
+      ctx.lineWidth = 1;
+      ctx.fillRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
+      ctx.strokeRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
+    }
     this.drawCities(ctx, session, vx0, vy0, vx1, vy1);
     this.drawArmies(ctx, session, rs);
+    if (rs.preview) {
+      const [ex, ey] = rs.preview.points[rs.preview.points.length - 1];
+      const [sx, sy] = cam.toScreen(ex, ey);
+      ctx.font = 'bold 12px system-ui, sans-serif';
+      const label = (rs.preview.attack ? 'Attack · ' : '') + rs.preview.eta;
+      const w = ctx.measureText(label).width + 10;
+      ctx.fillStyle = 'rgba(15,18,24,0.85)';
+      ctx.fillRect(sx - w / 2, sy - 38, w, 18);
+      ctx.fillStyle = '#ffe066';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, sx, sy - 29);
+    }
     if (rs.targeting && rs.mouseWorld) {
       const [sx, sy] = cam.toScreen(rs.mouseWorld[0], rs.mouseWorld[1]);
       ctx.strokeStyle = '#ffe066';

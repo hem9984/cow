@@ -236,7 +236,7 @@ function aiRecruit(ctx: Ctx): void {
   const prodCells = ctx.myProvinces
     .filter((id) => {
       const p = s.provinces[id]!;
-      return p.queue.length < 2 && (p.buildings.barracks || p.buildings.tankFactory || p.buildings.armsFactory || p.buildings.airfield || p.buildings.navalBase);
+      return p.queue.length < 2 && s.map.cells[id].isCity;
     })
     .sort((a, b) => threatAt(ctx, b) - threatAt(ctx, a));
   let made = 0;
@@ -409,6 +409,8 @@ function aiLand(ctx: Ctx): void {
       const cands = idle
         .filter((a) => !used.has(a.id))
         .filter((a) => !(dist(a.x, a.y, capCell.x, capCell.y) < 5 && garrisonNeeded(ctx)))
+        // Attack with proper armies; small detachments only take near-empty provinces.
+        .filter((a) => a.units.length >= 3 || t.defense < 3)
         .sort((a, b) => dist(a.x, a.y, c.x, c.y) - dist(b.x, b.y, c.x, c.y))
         .slice(0, 6);
       let sum = 0;

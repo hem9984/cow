@@ -217,10 +217,11 @@ export function primaryBuilding(type: UnitType): BuildingType | null {
 export function unitBuildTime(s: GameState, cell: number, type: UnitType): number {
   const p = s.provinces[cell]!;
   const b = primaryBuilding(type);
-  const lvl = b ? (p.buildings[b] ?? 1) : 1;
+  // Each level of the matching production building cuts build time by 10%.
+  const lvl = b ? (p.buildings[b] ?? 0) : 0;
   const doc = doctrineOf(s.nations[p.owner]);
   const dm = doc?.buildTime?.[UNITS[type].category] ?? 1;
-  return Math.round(UNITS[type].time * GAME_HOUR * Math.max(0.5, 1 - 0.08 * (lvl - 1)) * dm);
+  return Math.round(UNITS[type].time * GAME_HOUR * Math.max(0.5, 1 - 0.1 * lvl) * dm);
 }
 
 /** Unit cost for a nation, after doctrine modifiers. */
@@ -251,11 +252,10 @@ export function canRecruit(s: GameState, nation: number, cell: number, type: Uni
   const lvl = nat.tech[type] ?? 0;
   if (lvl <= 0) return { ok: false, reason: 'Not researched' };
   const def = UNITS[type];
-  for (const [b, l] of Object.entries(def.requires) as [BuildingType, number][]) {
-    if ((p.buildings[b] ?? 0) < l) return { ok: false, reason: `Requires ${BUILDINGS[b].name} ${l}` };
-  }
-  if (def.domain === 'sea' && !c.coastal) return { ok: false, reason: 'Coastal province required' };
-  if (type === 'militia' && p.core !== nation) return { ok: false, reason: 'Militia only in core provinces' };
+  // Any city you hold can produce units; production buildings only make it faster.
+  if (!c.isCity) return { ok: false, reason: 'Units are produced in cities' };
+  if (def.domain === 'sea' && !c.coastal) return { ok: false, reason: 'Coastal city required' };
+  if (type === 'nuclearMissile' && !p.buildings.nuclearFacility) return { ok: false, reason: `Requires ${BUILDINGS.nuclearFacility.name}` };
   if (p.queue.length >= 10) return { ok: false, reason: 'Queue full' };
   return { ok: true };
 }

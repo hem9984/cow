@@ -31,6 +31,12 @@ function layer(a: Army): 'ground' | 'water' | 'none' {
   return 'ground';
 }
 
+/** Aircraft can operate from any city or any province with an airfield. */
+export function isAirBase(s: GameState, cell: number): boolean {
+  const p = s.provinces[cell];
+  return !!p && (s.map.cells[cell].isCity || (p.buildings.airfield ?? 0) > 0);
+}
+
 export function armyRange(a: Army): number {
   let r = 0;
   for (const u of a.units) r = Math.max(r, UNITS[u.type].range);
@@ -333,7 +339,7 @@ export function rebaseAir(s: GameState, a: Army): void {
   for (const p of s.provinces) {
     if (!p || !(p.owner === a.owner || isAllied(s, p.owner, a.owner))) continue;
     const c = s.map.cells[p.id];
-    const d = dist(c.x, c.y, a.x, a.y) - (p.buildings.airfield ? 10000 : 0);
+    const d = dist(c.x, c.y, a.x, a.y) - (isAirBase(s, p.id) ? 10000 : 0);
     if (d < bestD) {
       bestD = d;
       best = p.id;
@@ -428,7 +434,7 @@ function stepAir(s: GameState, a: Army): void {
   a.y = ty;
   if (o.kind === 'relocate') {
     const p = s.provinces[o.cell];
-    if (p && p.buildings.airfield && (p.owner === a.owner || isAllied(s, p.owner, a.owner))) {
+    if (p && isAirBase(s, o.cell) && (p.owner === a.owner || isAllied(s, p.owner, a.owner))) {
       a.base = o.cell;
       a.cell = o.cell;
       a.order = { kind: 'idle' };

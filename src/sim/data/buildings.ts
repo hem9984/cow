@@ -25,27 +25,27 @@ export const BUILDINGS: Record<BuildingType, BuildingDef> = {
   barracks: {
     type: 'barracks', name: 'Barracks', maxLevel: 5, maxLevelRural: 3,
     cost: { money: 200, goods: 150 }, time: 6,
-    description: 'Trains infantry. Higher levels unlock advanced infantry and speed up training.', effect: 'Infantry; -8% build time per level',
+    description: 'Speeds up infantry training in this city.', effect: '-10% infantry build time per level',
   },
   tankFactory: {
     type: 'tankFactory', name: 'Tank Plant', maxLevel: 5, maxLevelRural: 2,
     cost: { money: 350, goods: 150, metal: 250 }, time: 10,
-    description: 'Builds armoured vehicles.', effect: 'Armour; -8% build time per level',
+    description: 'Speeds up armour production in this city.', effect: '-10% armour build time per level',
   },
   armsFactory: {
     type: 'armsFactory', name: 'Ordnance Works', maxLevel: 5, maxLevelRural: 2,
     cost: { money: 300, goods: 150, metal: 200 }, time: 8,
-    description: 'Builds artillery, anti-tank and anti-air guns.', effect: 'Support units; -8% build time per level',
+    description: 'Speeds up artillery, anti-tank and anti-air production.', effect: '-10% support build time per level',
   },
   airfield: {
     type: 'airfield', name: 'Airfield', maxLevel: 5, maxLevelRural: 3,
     cost: { money: 300, goods: 200, metal: 150, oil: 50 }, time: 8,
-    description: 'Builds and bases aircraft. Higher levels extend operational range.', effect: 'Aircraft; +8% air range per level',
+    description: 'Speeds up aircraft production, bases aircraft outside cities and extends their range.', effect: '-10% aircraft build time, +8% air range per level',
   },
   navalBase: {
     type: 'navalBase', name: 'Naval Base', maxLevel: 5, maxLevelRural: 2, coastalOnly: true,
     cost: { money: 350, goods: 150, metal: 250 }, time: 10,
-    description: 'Builds and repairs ships. Coastal provinces only.', effect: 'Ships; repairs fleets in port',
+    description: 'Speeds up shipbuilding and repairs fleets in port. Coastal provinces only.', effect: '-10% ship build time per level; repairs',
   },
   fortifications: {
     type: 'fortifications', name: 'Fortifications', maxLevel: 5, maxLevelRural: 5,

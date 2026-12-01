@@ -3,7 +3,7 @@ import { UNITS, UNIT_TYPES, levelDay, researchCost, upgradeCost, unitMaxHp } fro
 import { GAME_DAY, GAME_HOUR, MAX_CHAT } from './constants';
 import { buildingCostFor, canBuild, canRecruit, marketTrade, unitBuildTime, unitCost, primaryBuilding } from './economy';
 import { DOCTRINE_IDS, doctrineOf, type DoctrineId } from './data/doctrines';
-import { airRange, armyRange, isAirborneLand, rebaseAir } from './military';
+import { airRange, armyRange, isAirBase, isAirborneLand, rebaseAir } from './military';
 import { canSeeArmy } from './vision';
 import { findPath } from './path';
 import { makeArmy } from './setup';
@@ -209,19 +209,15 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       if (a.domain === 'sea') {
         for (const nb of s.map.cells[a.cell].neighbors) {
           const q = s.provinces[nb];
-          if (q && q.owner === n && q.buildings.navalBase) p = q;
+          if (q && q.owner === n && s.map.cells[nb].isCity) p = q;
         }
       }
-      if (!p || p.owner !== n) return fail('Must be in your own province (ships next to a naval base)');
+      if (!p || p.owner !== n || !s.map.cells[p.id].isCity) return fail('Units upgrade in your own cities (ships next to a coastal city)');
       const total: Record<string, number> = {};
       const ups: Unit[] = [];
       for (const u of a.units) {
         const max = nat.tech[u.type] ?? 0;
         if (u.level >= max) continue;
-        const req = UNITS[u.type].requires;
-        let ok = true;
-        for (const [b, l] of Object.entries(req)) if ((p.buildings[b as keyof typeof p.buildings] ?? 0) < (l as number)) ok = false;
-        if (!ok) continue;
         ups.push(u);
         const c = upgradeCost(u.type);
         for (const [k, v] of Object.entries(c)) total[k] = (total[k] ?? 0) + (v as number) * (max - u.level);
@@ -264,7 +260,7 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       if (!a || a.owner !== n || a.domain !== 'air') return fail('Select aircraft');
       if (!validCell(s, cmd.cell)) return fail('Invalid airfield');
       const p = s.provinces[cmd.cell];
-      if (!p || !(p.owner === n || isAllied(s, n, p.owner)) || !p.buildings.airfield) return fail('Target needs a friendly airfield');
+      if (!p || !(p.owner === n || isAllied(s, n, p.owner)) || !isAirBase(s, cmd.cell)) return fail('Aircraft can only be based in friendly cities or airfields');
       const b = s.map.cells[a.base];
       const c = s.map.cells[cmd.cell];
       const range = a.units.some((u) => u.type === 'nuclearMissile') ? 700 : airRange(s, a) * 2;
@@ -284,7 +280,7 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       if (!a.units.every((u) => u.type === 'paratrooper')) return fail('Only pure paratrooper armies can air-drop');
       if (!validCell(s, cmd.cell) || !s.provinces[cmd.cell]) return fail('Invalid drop zone');
       const p = s.provinces[a.cell];
-      if (!p || p.owner !== n || !p.buildings.airfield || a.path.length || a.embarked || a.inCombat || a.delay > 0) return fail('Paratroopers must be idle at one of your airfields');
+      if (!p || p.owner !== n || !isAirBase(s, a.cell) || a.path.length || a.embarked || a.inCombat || a.delay > 0) return fail('Paratroopers must be idle in one of your cities or airfields');
       const c = s.map.cells[cmd.cell];
       if (dist(a.x, a.y, c.x, c.y) > UNITS.paratrooper.airRange) return fail('Out of range');
       if (!canEnterLandProv(s, n, cmd.cell)) return fail('Cannot enter that province');
@@ -338,7 +334,7 @@ function dispatch(s: GameState, n: number, cmd: Command): CommandResult {
       if (p.construction?.building === cmd.building) return fail('That building is being upgraded');
       p.buildings[cmd.building]! -= 1;
       if (!p.buildings[cmd.building]) delete p.buildings[cmd.building];
-      if (cmd.building === 'airfield' && !p.buildings.airfield) for (const a of s.armies) if (a.domain === 'air' && a.base === cmd.cell && a.owner === n) rebaseAir(s, a);
+      if (cmd.building === 'airfield' && !isAirBase(s, cmd.cell)) for (const a of s.armies) if (a.domain === 'air' && a.base === cmd.cell && a.owner === n) rebaseAir(s, a);
       return OK;
     }
     case 'recruit': {

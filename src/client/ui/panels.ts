@@ -162,31 +162,32 @@ export function provincePanel(ui: UICtx, cell: number): HTMLElement {
       );
     });
     const list = h('div', { style: 'margin-top:6px' });
-    let any = false;
-    for (const t of UNIT_TYPES) {
-      const lvl = nat2.tech[t] ?? 0;
-      if (!lvl) continue;
-      const chk = canRecruit(s, me, cell, t);
-      if (!chk.ok && chk.reason === 'Coastal province required') continue;
-      if (!chk.ok && chk.reason === 'Militia only in core provinces') continue;
-      any = true;
-      const def = UNITS[t];
-      list.append(
-        h(
-          'div',
-          { class: 'unit-row small', title: def.description },
+    if (!c.isCity) {
+      list.append(h('div', { class: 'small muted' }, 'Units are produced in cities (■ or ★ on the map). Select one of your cities to train troops.'));
+    } else {
+      for (const t of UNIT_TYPES) {
+        const lvl = nat2.tech[t] ?? 0;
+        if (!lvl) continue;
+        const chk = canRecruit(s, me, cell, t);
+        if (!chk.ok && chk.reason === 'Coastal city required') continue;
+        const def = UNITS[t];
+        list.append(
           h(
             'div',
-            { class: 'name' },
-            h('div', null, `${def.name} `, h('span', { class: 'muted' }, `L${lvl}`)),
-            chk.ok ? h('div', null, costEl(unitCost(s, me, t), nat2.res), h('span', { class: 'cost' }, ` ⏱${durationText(unitBuildTime(s, cell, t))}`)) : h('div', { class: 'cost' }, chk.reason ?? ''),
+            { class: 'unit-row small', title: def.description },
+            h(
+              'div',
+              { class: 'name' },
+              h('div', null, `${def.name} `, h('span', { class: 'muted' }, `L${lvl}`)),
+              chk.ok ? h('div', null, costEl(unitCost(s, me, t), nat2.res), h('span', { class: 'cost' }, ` ⏱${durationText(unitBuildTime(s, cell, t))}`)) : h('div', { class: 'cost' }, chk.reason ?? ''),
+            ),
+            h('button', { class: 'small', disabled: !chk.ok, onclick: () => ui.send({ type: 'recruit', cell, unit: t, count: 1 }) }, '+1'),
+            h('button', { class: 'small', disabled: !chk.ok, onclick: () => ui.send({ type: 'recruit', cell, unit: t, count: 5 }) }, '+5'),
           ),
-          h('button', { class: 'small', disabled: !chk.ok, onclick: () => ui.send({ type: 'recruit', cell, unit: t, count: 1 }) }, '+1'),
-          h('button', { class: 'small', disabled: !chk.ok, onclick: () => ui.send({ type: 'recruit', cell, unit: t, count: 5 }) }, '+5'),
-        ),
-      );
+        );
+      }
+      list.append(h('div', { class: 'small muted', style: 'margin-top:4px' }, 'New units join the army garrisoned in this city. Barracks, Tank Plants, Ordnance Works, Airfields and Naval Bases speed up production.'));
     }
-    if (!any) list.append(h('div', { class: 'small muted' }, 'Build a Barracks, Tank Plant, Ordnance Works, Airfield or Naval Base to produce units here.'));
     sec.append(list);
     el.append(sec);
   }
@@ -341,12 +342,12 @@ export function armyPanel(ui: UICtx, ids: number[]): HTMLElement {
   if (a.domain === 'air') {
     if (isNuke) {
       act.append(h('button', { class: 'danger', onclick: () => ui.startTargeting('nuke', [a.id], 'Choose a province to strike with the nuclear missile') }, '☢ Launch strike'));
-      act.append(h('button', { onclick: () => ui.startTargeting('relocate', [a.id], 'Choose a friendly airfield') }, 'Relocate'));
+      act.append(h('button', { onclick: () => ui.startTargeting('relocate', [a.id], 'Choose a friendly city or airfield') }, 'Relocate'));
     } else {
       act.append(
         h('button', { onclick: () => ui.startTargeting('patrol', [a.id], 'Click a location to patrol (within range circle)') }, 'Patrol'),
         h('button', { onclick: () => ui.startTargeting('strike', [a.id], 'Click an enemy army or province to attack') }, 'Attack'),
-        h('button', { onclick: () => ui.startTargeting('relocate', [a.id], 'Click a friendly province with an airfield') }, 'Relocate'),
+        h('button', { onclick: () => ui.startTargeting('relocate', [a.id], 'Click a friendly city or airfield') }, 'Relocate'),
       );
       if (a.order.kind !== 'idle') act.append(h('button', { onclick: () => ui.send({ type: 'returnBase', army: a.id }) }, 'Return'));
     }

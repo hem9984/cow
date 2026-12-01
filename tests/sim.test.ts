@@ -417,3 +417,25 @@ describe('pathfinding', () => {
     expect(checked).toBeGreaterThan(10);
   });
 });
+
+describe('city production', () => {
+  it('any owned city trains units; rural provinces cannot; buildings speed it up', () => {
+    const s = quiet(createGame({ seed: 77, nations: 6, mapSize: 'small' }));
+    const me = 0;
+    const city = s.provinces.find((p) => p && p.owner === me && s.map.cells[p.id].isCity && p.id !== s.nations[me].capital && !p.buildings.tankFactory)!;
+    const rural = s.provinces.find((p) => p && p.owner === me && !s.map.cells[p.id].isCity)!;
+    expect(applyCommand(s, me, { type: 'recruit', cell: rural.id, unit: 'infantry', count: 1 }).ok).toBe(false);
+    expect(applyCommand(s, me, { type: 'recruit', cell: city.id, unit: 'lightTank', count: 1 }).ok).toBe(true);
+    const slow = city.queue[0].total;
+    city.buildings.tankFactory = 3;
+    applyCommand(s, me, { type: 'recruit', cell: city.id, unit: 'lightTank', count: 1 });
+    expect(city.queue[1].total).toBeLessThan(slow);
+    // produced units join the garrison army in the city
+    const garrison = s.armies.find((a) => a.owner === me && a.cell === city.id && a.domain === 'land');
+    const before = garrison?.units.length ?? 0;
+    run(s, GAME_HOUR * 8);
+    const after = s.armies.filter((a) => a.owner === me && a.cell === city.id && a.domain === 'land');
+    expect(after.length).toBe(1);
+    expect(after[0].units.length).toBeGreaterThan(before);
+  });
+});
