@@ -1,9 +1,9 @@
 node_modules
-dist
+/dist/
 .env*
 .claude/settings.local.json
-dist-server
-data
+/dist-server/
+/data/
 coverage
 test-results
 playwright-report
