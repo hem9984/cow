@@ -191,7 +191,8 @@ export interface ServerHello {
   nation: number;
   token: string;
   tps: number;
-  map: MapData;
+  /** Omitted when the client asked for noMap (it fetched the map over HTTP, or is reconnecting). */
+  map?: MapData;
   snapshot: Snapshot;
 }
 

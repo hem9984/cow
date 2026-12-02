@@ -231,10 +231,14 @@ export class Room {
     // Reconnect restores the same country, orders, queues and fog: everything lives in the authoritative state.
     if (nation >= 0) applyEntry(s, this.record({ t: s.tick, k: 'touch', n: nation }));
     const snapshot = buildSnapshot(s, nation, cache);
-    // The static map is large: serialise it once per room.
-    this.mapJson ??= JSON.stringify(s.map);
     const head = JSON.stringify({ type: 'joined', gameId: this.id, nation, token, tps: this.tps });
-    this.sendRaw(this.clients.get(clientId)!, `${head.slice(0, -1)},"map":${this.mapJson},"snapshot":${JSON.stringify({ ...snapshot, full: true })}}`);
+    // The static map is large. Clients that already fetched it over (compressed) HTTP, and reconnects, pass noMap.
+    let mapPart = '';
+    if (msg.noMap !== true) {
+      this.mapJson ??= JSON.stringify(s.map); // serialise once per room
+      mapPart = `,"map":${this.mapJson}`;
+    }
+    this.sendRaw(this.clients.get(clientId)!, `${head.slice(0, -1)}${mapPart},"snapshot":${JSON.stringify({ ...snapshot, full: true })}}`);
     return { clientId, nation };
   }
 
