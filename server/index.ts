@@ -3,6 +3,7 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import { extname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { GameStore, type Room } from './rooms';
@@ -29,10 +30,28 @@ const MIME: Record<string, string> = {
 };
 
 function send(res: ServerResponse, status: number, body: unknown): void {
-  const data = JSON.stringify(body);
-  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...corsHeaders() });
+  const { data, headers } = encode(res.req, Buffer.from(JSON.stringify(body)), 5);
+  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers, ...corsHeaders() });
   res.end(data);
 }
+
+// Hosts on a slow uplink (a laptop behind a tunnel) are bound by bytes sent, so compress anything sizeable.
+// Tunnels such as cloudflared strip WebSocket permessage-deflate, which makes HTTP the place to compress.
+type Encoding = 'br' | 'gzip';
+function pickEncoding(req: IncomingMessage | undefined): Encoding | null {
+  const ae = String(req?.headers['accept-encoding'] ?? '');
+  return /\bbr\b/.test(ae) ? 'br' : /\bgzip\b/.test(ae) ? 'gzip' : null;
+}
+function compress(data: Buffer, enc: Encoding, quality: number): Buffer {
+  return enc === 'br' ? brotliCompressSync(data, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: quality } }) : gzipSync(data, { level: Math.min(9, quality + 1) });
+}
+function encode(req: IncomingMessage | undefined, data: Buffer, quality: number): { data: Buffer; headers: Record<string, string> } {
+  const enc = data.length >= 1024 ? pickEncoding(req) : null;
+  if (!enc) return { data, headers: {} };
+  return { data: compress(data, enc, quality), headers: { 'content-encoding': enc, vary: 'accept-encoding' } };
+}
+/** Static files never change while the server runs (a rebuild changes their hashed names), so compress each once. */
+const staticCache = new Map<string, Buffer>();
 
 function corsHeaders(): Record<string, string> {
   return CORS_ORIGIN ? { 'access-control-allow-origin': CORS_ORIGIN, 'access-control-allow-headers': 'content-type', 'access-control-allow-methods': 'GET,POST,OPTIONS' } : {};
@@ -128,14 +147,22 @@ async function serveStatic(req: IncomingMessage, res: ServerResponse): Promise<v
     target = join(STATIC_DIR, 'index.html'); // SPA fallback
   }
   try {
-    const data = await readFile(target);
+    let data: Buffer = await readFile(target);
     const ext = extname(target);
     const immutable = target.includes(`${join(STATIC_DIR, 'assets')}`);
+    const enc = data.length >= 1024 && /\.(js|css|html|json|svg|map|txt)$/.test(ext) ? pickEncoding(req) : null;
+    if (enc) {
+      const key = `${enc}:${target}:${data.length}`;
+      let z = staticCache.get(key);
+      if (!z) staticCache.set(key, (z = compress(data, enc, 11)));
+      data = z;
+    }
     res.writeHead(200, {
       'content-type': MIME[ext] ?? 'application/octet-stream',
       'cache-control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
       'x-content-type-options': 'nosniff',
       'referrer-policy': 'same-origin',
+      ...(enc ? { 'content-encoding': enc, vary: 'accept-encoding' } : {}),
     });
     res.end(req.method === 'HEAD' ? undefined : data);
   } catch {

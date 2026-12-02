@@ -691,7 +691,7 @@ function openSocket(hello: Record<string, unknown>): Promise<{ ws: WebSocket; ms
     const timer = setTimeout(() => {
       ws.close();
       reject(new Error('Connection timed out'));
-    }, 15000);
+    }, 60000);
     ws.onopen = () => ws.send(JSON.stringify(hello));
     ws.onerror = () => {
       clearTimeout(timer);
@@ -754,8 +754,16 @@ async function connect(hello: Record<string, unknown>): Promise<void> {
   connecting = true;
   window.clearInterval(pollTimer);
   let res: { ws: WebSocket; msg: ServerHello };
+  let map: MapData;
   try {
-    res = await openSocket(hello);
+    // Fetch the static map over HTTP first (compressed: ~5x smaller), so the join message stays small.
+    // If that fetch fails, fall back to having the server embed the map in the join message.
+    const gameId = String(hello.gameId);
+    const viaHttp = await api<{ map: MapData }>(`/api/games/${encodeURIComponent(gameId)}/map`).then((r) => r.map, () => null);
+    res = await openSocket(viaHttp ? { ...hello, noMap: true } : hello);
+    const m = viaHttp ?? res.msg.map;
+    if (!m) throw new Error('The server did not send the map');
+    map = m;
   } catch (e) {
     connecting = false;
     alert((e as Error).message);
@@ -764,8 +772,9 @@ async function connect(hello: Record<string, unknown>): Promise<void> {
   }
   connecting = false;
   const { ws, msg } = res;
-  const state = stateFromSnapshot(msg.map, msg.snapshot);
-  const rejoin = msg.token ? { type: 'rejoin', gameId: msg.gameId, token: msg.token } : { type: 'spectate', gameId: msg.gameId };
+  const state = stateFromSnapshot(map, msg.snapshot);
+  // Reconnects only need a fresh snapshot; the map never changes.
+  const rejoin = msg.token ? { type: 'rejoin', gameId: msg.gameId, token: msg.token, noMap: true } : { type: 'spectate', gameId: msg.gameId, noMap: true };
   const session = new RemoteSession(ws, state, msg.nation, async () => {
     const r = await openSocket(rejoin);
     return { ws: r.ws, snapshot: r.msg.snapshot, tps: r.msg.tps };

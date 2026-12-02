@@ -68,6 +68,23 @@ describe('lobby', () => {
     room.claim({ nation: 1, name: 'B' });
     expect(room.status).toBe('running');
   });
+
+  it('omits the static map from the join message when the client asks for noMap', () => {
+    const store = new GameStore(dir, 10);
+    const room = newRoom(store);
+    const t = room.claim({ nation: 0, name: 'A' }) as { token: string };
+    room.start();
+    const full = new FakeSocket();
+    room.connect(full as never, { type: 'rejoin', token: t.token });
+    const lean = new FakeSocket();
+    room.connect(lean as never, { type: 'rejoin', token: t.token, noMap: true });
+    const a = full.last('joined') as { map?: unknown; snapshot: unknown };
+    const b = lean.last('joined') as { map?: unknown; snapshot: unknown; nation: number };
+    expect(a.map).toEqual(room.mapInfo().map);
+    expect(b.map).toBeUndefined();
+    expect(b.nation).toBe(0);
+    expect(b.snapshot).toBeTruthy();
+  });
 });
 
 describe('ordered commands', () => {
