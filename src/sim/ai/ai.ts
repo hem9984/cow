@@ -20,6 +20,7 @@ import {
   type TradeRes,
 } from '../economy';
 import { airRange, basePos, baseValid, hasWarhead, isAirborne } from '../air';
+import { estimateDamage } from '../combat';
 import { armyRange } from '../military';
 import { stateRandom } from '../rng';
 import type { Army, BuildingType, Command, GameState, Nation, Proposal, Resources, ResKey, UnitType } from '../types';
@@ -441,11 +442,13 @@ function aiLand(ctx: Ctx): void {
   }
 
   // 2. Defend threatened provinces (capital first).
+  // Only cities (stars) get reinforced reactively; rural ground is traded for tempo.
   const threatened = ctx.myProvinces
-    .map((id) => ({ id, t: threatAt(ctx, id) * (id === nat.capital ? 2 : s.map.cells[id].isCity ? 1.4 : 1) }))
+    .filter((id) => s.map.cells[id].isCity)
+    .map((id) => ({ id, t: threatAt(ctx, id) * (id === nat.capital ? 2 : 1.2) }))
     .filter((x) => x.t > 8)
     .sort((a, b) => b.t - a.t)
-    .slice(0, 6);
+    .slice(0, 4);
   for (const th of threatened) {
     const c = s.map.cells[th.id];
     let have = 0;
@@ -465,37 +468,51 @@ function aiLand(ctx: Ctx): void {
     }
   }
 
-  // 3. Offensive operations.
+  // 3. Offensive operations: estimate each battle with the real combat model and
+  //    commit a concentrated force when it should win; otherwise mass at the border.
   if (ctx.enemies.length || s.provinces.some((p) => p && p.owner < 0)) {
     let targets = enemyTargets(ctx);
     if (!targets.length) targets = overseasTargets(ctx);
-    const aggression = 1.5 - nat.aggression * 0.4 - (ctx.skill >= 1 ? 0.15 : 0);
-    targets.sort((a, b) => a.defense / (a.value + 1) - b.defense / (b.value + 1));
-    for (const t of targets.slice(0, 8)) {
+    // Required odds: skilled and aggressive AIs accept narrower margins.
+    const need = 1.45 - nat.aggression * 0.35 - (ctx.skill >= 1 ? 0.1 : 0) + (ctx.skill < 0.5 ? 0.25 : 0);
+    const scored = targets.map((t) => ({ t, defenders: ctx.seenEnemies.filter((e) => e.domain === 'land' && !e.embarked && dist(e.x, e.y, s.map.cells[t.cell].x, s.map.cells[t.cell].y) < 15) }));
+    // Cities (stars) first, then weakly defended ground.
+    scored.sort((a, b) => b.t.value - a.t.value || a.t.defense - b.t.defense);
+    for (const { t, defenders } of scored.slice(0, 10)) {
       const c = s.map.cells[t.cell];
       const cands = idle
         .filter((a) => !used.has(a.id))
         .filter((a) => !(dist(a.x, a.y, capCell.x, capCell.y) < 5 && garrisonNeeded(ctx)))
-        .filter((a) => a.units.length >= 3 || t.defense < 3)
-        .sort((a, b) => dist(a.x, a.y, c.x, c.y) - dist(b.x, b.y, c.x, c.y))
-        .slice(0, 6);
-      let sum = 0;
+        .filter((a) => dist(a.x, a.y, c.x, c.y) < 260)
+        .sort((a, b) => dist(a.x, a.y, c.x, c.y) - dist(b.x, b.y, c.x, c.y));
+      if (!cands.length) continue;
       const group: Army[] = [];
-      for (const a of cands) {
-        if (dist(a.x, a.y, c.x, c.y) > 450) break;
+      let odds = 0;
+      for (const a of cands.slice(0, 6)) {
         group.push(a);
-        sum += armyPower(a);
-        if (sum > t.defense * aggression + 4) break;
+        odds = defenders.length ? battleOdds(s, group, defenders, t.cell) : Infinity;
+        if (odds >= need + 0.3) break;
       }
-      if (sum <= t.defense * aggression || !group.length) continue;
-      for (const a of group) {
-        const ranged = a.units.every((u) => UNITS[u.type].range > 0);
-        if (ranged) {
-          const enemy = ctx.seenEnemies.find((e) => e.domain === 'land' && dist(e.x, e.y, c.x, c.y) < 15);
-          if (enemy && cmd(ctx, { type: 'attackArmy', armies: [a.id], target: enemy.id })) used.add(a.id);
-          continue;
+      if (odds >= need) {
+        for (const a of group) {
+          const ranged = a.units.every((u) => UNITS[u.type].range > 0);
+          if (ranged && defenders.length) {
+            if (cmd(ctx, { type: 'attackArmy', armies: [a.id], target: defenders[0].id })) used.add(a.id);
+            continue;
+          }
+          if (cmd(ctx, { type: 'move', armies: [a.id], cell: t.cell })) used.add(a.id);
         }
-        if (cmd(ctx, { type: 'move', armies: [a.id], cell: t.cell })) used.add(a.id);
+      } else if (t.value > 1 && odds > need * 0.4) {
+        // Not strong enough yet: gather the group in our border province next to the target.
+        const stage = s.map.cells[t.cell].neighbors.find((nb) => s.provinces[nb]?.owner === n);
+        if (stage === undefined) continue;
+        for (const a of group) {
+          if (a.cell === stage) {
+            used.add(a.id); // already waiting at the staging point
+            continue;
+          }
+          if (cmd(ctx, { type: 'move', armies: [a.id], cell: stage })) used.add(a.id);
+        }
       }
     }
   }
@@ -528,6 +545,23 @@ function aiLand(ctx: Ctx): void {
       }
     }
   }
+}
+
+/**
+ * Estimated battle outcome with the real combat model: how many rounds our
+ * group survives divided by how many rounds the defenders survive (>1 = we win).
+ */
+function battleOdds(s: GameState, attackers: Army[], defenders: Army[], cell: number): number {
+  const c = s.map.cells[cell];
+  const atk: Army = { ...attackers[0], units: attackers.flatMap((a) => a.units), path: [cell], order: { kind: 'move' }, landedAt: undefined };
+  const def: Army = { ...defenders[0], units: defenders.flatMap((a) => a.units), x: c.x, y: c.y, cell, path: [], order: { kind: 'idle' } };
+  const ourDmg = estimateDamage(s, atk, def, 'attack');
+  const theirDmg = estimateDamage(s, def, atk, 'defense');
+  const ourHp = atk.units.reduce((t, u) => t + u.hp, 0);
+  const theirHp = def.units.reduce((t, u) => t + u.hp, 0);
+  if (ourDmg <= 0) return 0;
+  if (theirDmg <= 0) return Infinity;
+  return ourHp / theirDmg / (theirHp / ourDmg);
 }
 
 function garrisonNeeded(ctx: Ctx): boolean {
@@ -778,13 +812,15 @@ export function stepAI(s: GameState): void {
     try {
       const ctx = buildCtx(s, nat.id, terr);
       const phase = Math.floor(s.tick / AI_PERIOD) % 4;
+      // Tutorial neighbours only defend what they have: no economy, no new units.
+      const sparring = !!s.settings.tutorial && nat.passive;
       aiMerge(ctx);
       aiLand(ctx);
       aiAir(ctx);
       aiNavy(ctx);
-      if (phase === 0) aiResearch(ctx);
-      if (phase === 1) aiBuild(ctx);
-      if (phase === 2 || phase === 0) aiRecruit(ctx);
+      if (phase === 0 && !sparring) aiResearch(ctx);
+      if (phase === 1 && !sparring) aiBuild(ctx);
+      if ((phase === 2 || phase === 0) && !sparring) aiRecruit(ctx);
       if (phase === 3) {
         aiMarket(ctx);
         aiDiplomacy(ctx);

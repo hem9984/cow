@@ -4,6 +4,7 @@
 import { feature } from 'topojson-client';
 import type { GeometryCollection, Topology } from 'topojson-specification';
 import landTopo from 'world-atlas/land-110m.json';
+import countriesTopo from 'world-atlas/countries-110m.json';
 
 /** Map extent in degrees (Antarctica and the high Arctic are cut off). */
 export const EARTH_BOUNDS = { west: -180, east: 180, north: 83, south: -58 };
@@ -18,12 +19,12 @@ interface Ring {
 
 let rings: Ring[] | null = null;
 
-function loadRings(): Ring[] {
-  if (rings) return rings;
-  const topo = landTopo as unknown as Topology;
-  const geo = feature(topo, topo.objects.land as GeometryCollection) as unknown as { features: { geometry: { type: string; coordinates: number[][][] | number[][][][] } }[] };
+type Features = { features: { properties?: { name?: string }; geometry: { type: string; coordinates: number[][][] | number[][][][] } | null }[] };
+
+function toRings(geo: Features, tag?: (name: string) => void): Ring[] {
   const out: Ring[] = [];
   for (const f of geo.features) {
+    if (!f.geometry) continue;
     const polys = f.geometry.type === 'Polygon' ? [f.geometry.coordinates as number[][][]] : (f.geometry.coordinates as number[][][][]);
     for (const poly of polys) {
       for (const ring of poly) {
@@ -41,11 +42,51 @@ function loadRings(): Ring[] {
           y1 = Math.max(y1, lat);
         });
         out.push({ pts, x0, y0, x1, y1 });
+        tag?.(f.properties?.name ?? '');
       }
     }
   }
-  rings = out;
   return out;
+}
+
+function loadRings(): Ring[] {
+  if (rings) return rings;
+  const topo = landTopo as unknown as Topology;
+  rings = toRings(feature(topo, topo.objects.land as GeometryCollection) as unknown as Features);
+  return rings;
+}
+
+function inRing(r: Ring, lon: number, lat: number): boolean {
+  if (lon < r.x0 || lon > r.x1 || lat < r.y0 || lat > r.y1) return false;
+  let inside = false;
+  const p = r.pts;
+  const n = p.length / 2;
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const xi = p[i * 2];
+    const yi = p[i * 2 + 1];
+    const xj = p[j * 2];
+    const yj = p[j * 2 + 1];
+    if (yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+let countryRings: { rings: Ring[]; names: string[] } | null = null;
+
+/** Modern country (Natural Earth 1:110m name) containing a point, or null at sea. */
+export function earthCountry(lon: number, lat: number): string | null {
+  if (!countryRings) {
+    const topo = countriesTopo as unknown as Topology;
+    const names: string[] = [];
+    const rs = toRings(feature(topo, topo.objects.countries as GeometryCollection) as unknown as Features, (n) => names.push(n));
+    countryRings = { rings: rs, names };
+  }
+  // Even-odd per country so lakes/enclaves inside a country count out.
+  const hits = new Map<string, boolean>();
+  const { rings: rs, names } = countryRings;
+  for (let i = 0; i < rs.length; i++) if (inRing(rs[i], lon, lat)) hits.set(names[i], !hits.get(names[i]));
+  for (const [name, inside] of hits) if (inside) return name;
+  return null;
 }
 
 /** Even-odd point-in-polygon over all land rings (holes such as the Caspian count out). */
@@ -89,4 +130,10 @@ export function toLonLat(x: number, y: number, w: number, h: number): [number, n
 export function earthAspect(): number {
   const b = EARTH_BOUNDS;
   return (b.north - b.south) / (b.east - b.west);
+}
+
+/** Inverse of toLonLat. */
+export function fromLonLat(lon: number, lat: number, w: number, h: number): [number, number] {
+  const b = EARTH_BOUNDS;
+  return [((lon - b.west) / (b.east - b.west)) * w, ((b.north - lat) / (b.north - b.south)) * h];
 }

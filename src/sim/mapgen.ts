@@ -1,7 +1,8 @@
 import { Delaunay } from 'd3-delaunay';
 import { Rng } from './rng';
 import type { Cell, EdgeType, Geography, MapData, MapSize, ResKey, Terrain } from './types';
-import { EARTH_CONTINENTS, earthAspect, earthContinent, isEarthLand, toLonLat } from './earth';
+import { EARTH_BOUNDS, EARTH_CONTINENTS, earthAspect, earthContinent, earthCountry, fromLonLat, isEarthLand, toLonLat } from './earth';
+import { HISTORIC_POWERS, historicPowerAt } from './data/historic';
 import { TERRAIN } from './data/terrain';
 import { provinceName } from './data/names';
 import { CITY_STARS } from './constants';
@@ -10,6 +11,8 @@ export interface GeneratedMap {
   map: MapData;
   owners: number[]; // nation index per cell, -1 for sea
   capitals: number[];
+  /** Historic scenario: power code per nation index. */
+  powers?: string[];
 }
 
 export const MAP_SIZES: Record<MapSize, { w: number; h: number; name: string }> = {
@@ -180,9 +183,9 @@ function wiggle(ax: number, ay: number, bx: number, by: number, w: number, h: nu
 }
 
 /** Variable-density Poisson-disc sampling: province sizes vary across the map. */
-function samplePoints(rng: Rng, w: number, h: number, density: ValueNoise, spacing: number): [number, number][] {
-  const rAt = (x: number, y: number) => spacing * (0.72 + 0.62 * density.fbm(x / 420, y / 420, 3));
-  const rMin = spacing * 0.62;
+function samplePoints(rng: Rng, w: number, h: number, density: ValueNoise, spacing: number, scale?: (x: number, y: number) => number, minScale = 1): [number, number][] {
+  const rAt = (x: number, y: number) => spacing * (0.72 + 0.62 * density.fbm(x / 420, y / 420, 3)) * (scale ? scale(x, y) : 1);
+  const rMin = spacing * 0.62 * minScale;
   const cs = rMin / Math.SQRT2;
   const gw = Math.ceil(w / cs);
   const gh = Math.ceil(h / cs);
@@ -239,8 +242,13 @@ export function mapDims(size: MapSize, geography: Geography): { w: number; h: nu
   return { w: base.w, h: base.h };
 }
 
-export function generateMap(seed: number, nationCount: number, size: MapSize, geography: Geography = 'random'): GeneratedMap {
+export function generateMap(seed: number, nationCount: number, size: MapSize, geography: Geography = 'random', historic = false): GeneratedMap {
   const rng = new Rng(seed);
+  // The historic scenario needs real-world geography and a fixed density (its nation list is fixed).
+  if (historic) {
+    geography = 'earth';
+    nationCount = 100;
+  }
   const { w, h } = mapDims(size, geography);
 
   // 1. Irregular province seeds (varying size and neighbour count), one light relaxation pass.
@@ -248,7 +256,7 @@ export function generateMap(seed: number, nationCount: number, size: MapSize, ge
   // Enough provinces per nation: Earth has less land, so its provinces are smaller.
   const landFrac = geography === 'earth' ? 0.27 : 0.48;
   const spacing = Math.max(24, Math.min(SPACING, Math.sqrt((w * h * landFrac) / (Math.max(nationCount, 4) * 24 * 1.52))));
-  let pts = samplePoints(rng, w, h, densityNoise, spacing);
+  let pts = historic ? samplePoints(rng, w, h, densityNoise, spacing, (x, y) => historicDensity(...toLonLat(x, y, w, h)), 0.5) : samplePoints(rng, w, h, densityNoise, spacing);
   let delaunay = Delaunay.from(pts);
   let voronoi = delaunay.voronoi([0, 0, w, h]);
   pts = pts.map((p, i) => {
@@ -390,8 +398,54 @@ export function generateMap(seed: number, nationCount: number, size: MapSize, ge
   }
   for (const c of cells) if (c.land) c.coastal = c.neighbors.some((n) => !cells[n].land);
 
-  // 5. Capitals: farthest point sampling over land cells on decent landmasses.
   const landCells = cells.filter((c) => c.land);
+  const hist = historic ? historicOwnership(cells, landCells, w, h, spacing) : null;
+  const capitals: number[] = hist ? hist.capitals : randomCapitals(cells, landCells, landComps, nationCount, rng);
+  const owners: number[] = hist ? hist.owners : growNations(cells, landCells, landComps, capitals, rng);
+
+  // 7. Cities.
+  const used = new Set<string>();
+  const realName = new Map<number, string>();
+  for (let n = 0; n < capitals.length; n++) {
+    const mine = landCells.filter((c) => owners[c.id] === n);
+    const cap = cells[capitals[n]];
+    cap.isCity = true;
+    if (hist) {
+      // Real cities snap to the nearest own province; the capital is always first.
+      const pw = HISTORIC_POWERS.find((p) => p.code === hist.powers[n])!;
+      realName.set(cap.id, pw.cities[0][0]);
+      for (const [name, lon, lat] of pw.cities.slice(1)) {
+        const [x, y] = fromLonLat(lon, lat, w, h);
+        let best: Cell | null = null;
+        let bd = spacing * 2.2;
+        for (const c of mine) {
+          const d = Math.hypot(c.x - x, c.y - y);
+          if (d < bd) {
+            bd = d;
+            best = c;
+          }
+        }
+        if (!best || best.isCity) continue;
+        best.isCity = true;
+        realName.set(best.id, name);
+      }
+    } else placeCities(cells, mine, rng);
+    guaranteeResources(mine, rng);
+  }
+  const cityCells = landCells.filter((c) => c.isCity);
+  for (const c of landCells) {
+    if (c.isCity) c.terrain = 'urban';
+    c.name = realName.get(c.id) ?? (hist ? regionName(c, cityCells, owners, realName, used, rng) : provinceName(rng, used, c.isCity));
+    used.add(c.name);
+    // Eligible major cities (capitals included) award exactly 10 stars; other provinces none.
+    c.stars = c.isCity ? CITY_STARS : 0;
+  }
+  void EARTH_BOUNDS;
+  return finishMap(seed, w, h, cells, landComps, geography, rng, owners, capitals, hist?.powers);
+}
+
+function randomCapitals(cells: Cell[], landCells: Cell[], landComps: number[][], nationCount: number, rng: Rng): number[] {
+  // 5. Capitals: farthest point sampling over land cells on decent landmasses.
   const bigEnough = landCells.filter((c) => landComps[c.island].length >= 25 && c.terrain !== 'mountains');
   const candidates = bigEnough.length >= nationCount ? bigEnough : landCells;
   const capitals: number[] = [];
@@ -412,7 +466,10 @@ export function generateMap(seed: number, nationCount: number, size: MapSize, ge
     if (best < 0) break;
     capitals.push(best);
   }
+  return capitals;
+}
 
+function growNations(cells: Cell[], landCells: Cell[], landComps: number[][], capitals: number[], rng: Rng): number[] {
   // 6. Round-robin region growing for balanced nations.
   const owners = new Array<number>(cells.length).fill(-1);
   const heaps = capitals.map((cap) => {
@@ -460,13 +517,11 @@ export function generateMap(seed: number, nationCount: number, size: MapSize, ge
     }
     for (const id of comp) owners[id] = best;
   }
+  return owners;
+}
 
-  // 7. Cities.
-  const used = new Set<string>();
-  for (let n = 0; n < capitals.length; n++) {
-    const mine = landCells.filter((c) => owners[c.id] === n);
-    const cap = cells[capitals[n]];
-    cap.isCity = true;
+function placeCities(cells: Cell[], mine: Cell[], rng: Rng): void {
+  {
     const wanted = Math.max(2, Math.round(mine.length / 7));
     const shuffled = rng.shuffle([...mine]).sort((a, b) => {
       const sa = (a.coastal ? 1 : 0) + (a.terrain === 'plains' ? 1 : 0) - (a.terrain === 'mountains' ? 2 : 0);
@@ -483,6 +538,12 @@ export function generateMap(seed: number, nationCount: number, size: MapSize, ge
       c.isCity = true;
       count++;
     }
+  }
+  void cells;
+}
+
+function guaranteeResources(mine: Cell[], rng: Rng): void {
+  {
     // Guarantee every nation has every resource at least twice.
     const resList: ResKey[] = ['food', 'goods', 'steel', 'oil'];
     for (const r of resList) {
@@ -495,12 +556,9 @@ export function generateMap(seed: number, nationCount: number, size: MapSize, ge
       }
     }
   }
-  for (const c of landCells) {
-    if (c.isCity) c.terrain = 'urban';
-    c.name = provinceName(rng, used, c.isCity);
-    // Eligible major cities (capitals included) award exactly 10 stars; other provinces none.
-    c.stars = c.isCity ? CITY_STARS : 0;
-  }
+}
+
+function finishMap(seed: number, w: number, h: number, cells: Cell[], landComps: number[][], geography: Geography, rng: Rng, owners: number[], capitals: number[], powers?: string[]): GeneratedMap {
   // Water bodies.
   components(cells, (c) => !c.land).forEach((comp, i) => comp.forEach((id) => (cells[id].island = i)));
   addStraits(cells);
@@ -533,7 +591,7 @@ export function generateMap(seed: number, nationCount: number, size: MapSize, ge
   }
   nameSeas(cells, rng);
 
-  return { map: { seed, width: w, height: h, cells, geography, continents }, owners, capitals };
+  return { map: { seed, width: w, height: h, cells, geography, continents }, owners, capitals, powers };
 }
 
 function nameSeas(cells: Cell[], rng: Rng): void {
@@ -731,4 +789,121 @@ export function roadPoint(map: MapData, a: number, b: number, t: number): [numbe
   const B = map.cells[b];
   const u = 1 - t;
   return [u * u * A.x + 2 * u * t * qx + t * t * B.x, u * u * A.y + 2 * u * t * qy + t * t * B.y];
+}
+
+/**
+ * Historic scenario ownership: each land province belongs to the 1939 power
+ * whose territory contains its centre; coastal and island provinces the
+ * low-resolution polygons miss join their nearest neighbour. Powers too small
+ * to hold a province centre take the province nearest their capital.
+ */
+function historicOwnership(cells: Cell[], landCells: Cell[], w: number, h: number, spacing: number): { owners: number[]; capitals: number[]; powers: string[] } {
+  const code = new Array<string | null>(cells.length).fill(null);
+  for (const c of landCells) {
+    const [lon, lat] = toLonLat(c.x, c.y, w, h);
+    const country = earthCountry(lon, lat);
+    code[c.id] = country ? historicPowerAt(country, lon, lat) : null;
+  }
+  // Spread known owners over land neighbours (breadth-first), then islands by distance.
+  let frontier = landCells.filter((c) => code[c.id] !== null).map((c) => c.id);
+  while (frontier.length) {
+    const next: number[] = [];
+    for (const id of frontier)
+      for (const nb of cells[id].neighbors)
+        if (cells[nb].land && code[nb] === null) {
+          code[nb] = code[id];
+          next.push(nb);
+        }
+    frontier = next;
+  }
+  const known = landCells.filter((c) => code[c.id] !== null);
+  for (const c of landCells) {
+    if (code[c.id] !== null) continue;
+    let best: Cell | null = null;
+    let bd = Infinity;
+    for (const k of known) {
+      const d = Math.hypot(k.x - c.x, k.y - c.y);
+      if (d < bd) {
+        bd = d;
+        best = k;
+      }
+    }
+    code[c.id] = best ? code[best.id] : null;
+  }
+  // Capitals: own province nearest the real capital; tiny powers claim one.
+  const capOf = new Map<string, number>();
+  const taken = new Set<number>();
+  const nearest = (x: number, y: number, ok: (c: Cell) => boolean, max: number): Cell | null => {
+    let best: Cell | null = null;
+    let bd = max;
+    for (const c of landCells) {
+      if (!ok(c)) continue;
+      const d = Math.hypot(c.x - x, c.y - y);
+      if (d < bd) {
+        bd = d;
+        best = c;
+      }
+    }
+    return best;
+  };
+  for (const p of HISTORIC_POWERS) {
+    const [x, y] = fromLonLat(p.cities[0][1], p.cities[0][2], w, h);
+    const c = nearest(x, y, (c) => code[c.id] === p.code, Infinity);
+    if (c) {
+      capOf.set(p.code, c.id);
+      taken.add(c.id);
+    }
+  }
+  for (const p of HISTORIC_POWERS) {
+    if (capOf.has(p.code)) continue;
+    const [x, y] = fromLonLat(p.cities[0][1], p.cities[0][2], w, h);
+    const c = nearest(x, y, (c) => !taken.has(c.id), spacing * 2.5);
+    if (!c) continue;
+    code[c.id] = p.code;
+    capOf.set(p.code, c.id);
+    taken.add(c.id);
+  }
+  const powers = HISTORIC_POWERS.filter((p) => capOf.has(p.code)).map((p) => p.code);
+  const index = new Map(powers.map((p, i) => [p, i]));
+  const owners = cells.map((c) => (c.land && code[c.id] !== null ? index.get(code[c.id]!) ?? -1 : -1));
+  // A power whose provinces were all reassigned keeps none: give leftovers to neighbours.
+  for (const c of landCells) if (owners[c.id] < 0) owners[c.id] = owners[c.neighbors.find((n) => owners[n] >= 0) ?? -1] ?? 0;
+  return { owners, capitals: powers.map((p) => capOf.get(p)!), powers };
+}
+
+const BEARINGS = ['East', 'Northeast', 'North', 'Northwest', 'West', 'Southwest', 'South', 'Southeast'];
+
+/** Rural province name in the historic scenario: a direction from the nearest own city ("North Lyon"). */
+function regionName(c: Cell, cities: Cell[], owners: number[], realName: Map<number, string>, used: Set<string>, rng: Rng): string {
+  const near = cities
+    .filter((k) => owners[k.id] === owners[c.id] && realName.has(k.id))
+    .sort((a, b) => Math.hypot(a.x - c.x, a.y - c.y) - Math.hypot(b.x - c.x, b.y - c.y))
+    .slice(0, 3);
+  for (const k of near) {
+    const ang = Math.atan2(k.y - c.y, c.x - k.x); // screen y grows downwards
+    const i = (Math.round(ang / (Math.PI / 4)) + 8) % 8;
+    const city = realName.get(k.id)!;
+    for (const name of [`${BEARINGS[i]} ${city}`, `${BEARINGS[(i + 1) % 8]} ${city}`, `${BEARINGS[(i + 7) % 8]} ${city}`, `Upper ${city}`, `Lower ${city}`, `Greater ${city}`, `Outer ${city}`])
+      if (!used.has(name)) return name;
+  }
+  if (near.length) {
+    const k = near[0];
+    const ang = Math.atan2(k.y - c.y, c.x - k.x);
+    const base = `${BEARINGS[(Math.round(ang / (Math.PI / 4)) + 8) % 8]} ${realName.get(k.id)!}`;
+    for (let i = 2; i < 100; i++) if (!used.has(`${base} ${i}`)) return `${base} ${i}`;
+  }
+  return provinceName(rng, used, false);
+}
+
+/**
+ * Province size multiplier for the historic map: the main theatres (Europe,
+ * Middle East, East Asia, Central America) get smaller provinces, while the
+ * stretched high latitudes of the equirectangular projection get larger ones.
+ */
+function historicDensity(lon: number, lat: number): number {
+  let k = Math.min(1.7, 1 / Math.sqrt(Math.max(0.2, Math.cos((lat * Math.PI) / 180))));
+  if (lon > -11 && lon < 45 && lat > 34 && lat < 62) k *= 0.52; // Europe
+  else if (lon > -92 && lon < -60 && lat > 7 && lat < 24) k *= 0.6; // Central America and the Caribbean
+  else if (lon >= 45 && lon < 145 && lat > -10 && lat < 46) k *= 0.8; // Middle East, South and East Asia
+  return Math.max(0.5, k);
 }

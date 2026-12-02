@@ -466,6 +466,8 @@ export interface GameSettings {
   aiTakeover?: boolean;
   /** Maximum human players. */
   playerCap: number;
+  /** Guided tutorial match (client shows step-by-step guidance). */
+  tutorial?: boolean;
 }
 
 export interface CommandRecord {

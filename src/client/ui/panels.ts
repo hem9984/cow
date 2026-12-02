@@ -312,7 +312,17 @@ export function armyPanel(ui: UICtx, ids: number[]): HTMLElement {
   const el = h(
     'div',
     null,
-    h('div', { class: 'spread' }, h('h3', { style: 'margin:0' }, armyTitle(a)), own ? h('button', { class: 'small', 'aria-label': 'Rename', onclick: () => rename(ui, a) }, '✎') : null),
+    h(
+      'div',
+      { class: 'spread' },
+      h('h3', { style: 'margin:0' }, armyTitle(a)),
+      h(
+        'span',
+        { class: 'row' },
+        a.domain !== 'air' && s.map.cells[a.cell]?.land ? h('button', { class: 'small', title: 'Open the province this formation is in', onclick: () => ui.selectCell(a.cell) }, `📍 ${s.map.cells[a.cell].name}`) : null,
+        own ? h('button', { class: 'small', 'aria-label': 'Rename', onclick: () => rename(ui, a) }, '✎') : null,
+      ),
+    ),
     h('div', { class: 'row small', style: 'margin:4px 0' }, flag(s, a.owner), nationName(s, a.owner), relationTag(s, me, a.owner)),
     h('div', { class: 'small' }, armyStatus(s, a, ui.session.tps)),
     h('div', { class: 'spread small', style: 'margin-top:4px' }, h('span', null, `HP ${fmt(hp)} / ${fmt(max)}`), h('span', { class: 'muted' }, `Strength ${armyPower(a).toFixed(0)}`)),

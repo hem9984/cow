@@ -4,6 +4,7 @@ import { nationCode, nationName as genNationName, nationPalette } from './data/n
 import { DOCTRINE_IDS } from './data/doctrines';
 import { STARTING_NODES, techFromDone } from './data/research';
 import { DEFAULT_FEATURES, SCENARIO_BY_ID, victoryFor, type VictoryMode } from './data/scenarios';
+import { HISTORIC_BY_CODE } from './data/historic';
 import { UNITS, unitMaxHp } from './data/units';
 import type { Army, GameSettings, GameState, MapData, Nation, Province, Unit, UnitType } from './types';
 import { CITY_STARS, STATE_VERSION } from './constants';
@@ -71,6 +72,11 @@ export interface CreateOptions extends Partial<GameSettings> {
 }
 
 /** Fill in scenario defaults and derived victory thresholds. */
+/** Whether the settings select the real-countries (1939) map. */
+export function isHistoric(settings: Pick<GameSettings, 'scenario'>): boolean {
+  return !!SCENARIO_BY_ID[settings.scenario]?.historic;
+}
+
 export function resolveSettings(input: CreateOptions): GameSettings {
   const sc = SCENARIO_BY_ID[input.scenario ?? ''] ?? null;
   const settings: GameSettings = {
@@ -79,6 +85,11 @@ export function resolveSettings(input: CreateOptions): GameSettings {
     ...input,
     features: { ...DEFAULT_FEATURES, ...(input.features ?? {}) },
   };
+  if (sc?.historic) {
+    // The historic map is fixed: real-world geography at world size.
+    settings.geography = 'earth';
+    settings.mapSize = 'world';
+  }
   settings.nations = Math.max(2, Math.min(100, Math.round(settings.nations)));
   settings.playerCap = Math.max(1, Math.min(settings.nations, Math.round(settings.playerCap || settings.nations)));
   settings.coalitionCap = Math.max(2, Math.min(100, Math.round(settings.coalitionCap || 10)));
@@ -87,7 +98,11 @@ export function resolveSettings(input: CreateOptions): GameSettings {
 
 export function createGame(input: CreateOptions = {}): GameState {
   const settings = resolveSettings(input);
-  const gen = generateMap(settings.seed, settings.nations, settings.mapSize, settings.geography);
+  const gen = generateMap(settings.seed, settings.nations, settings.mapSize, settings.geography, isHistoric(settings));
+  if (gen.powers) {
+    settings.nations = gen.powers.length;
+    settings.playerCap = Math.min(settings.playerCap, settings.nations);
+  }
   const total = gen.map.cells.reduce((t, c) => t + c.stars, 0);
   // Victory defaults derive from the scenario and the map's total stars.
   const sc = SCENARIO_BY_ID[settings.scenario] ?? SCENARIO_BY_ID.regional;
@@ -111,14 +126,16 @@ export function createGame(input: CreateOptions = {}): GameState {
   const startRes = settings.startResources;
   const empty = encodeBits(new Uint8Array(gen.map.cells.length));
   for (let i = 0; i < n; i++) {
-    const nm = genNationName(rng, usedNames);
+    const hp = gen.powers ? HISTORIC_BY_CODE[gen.powers[i]] : null;
+    const nm = hp ? { name: hp.name, adjective: hp.adjective } : genNationName(rng, usedNames);
     const done = [...STARTING_NODES];
+    if (hp) usedCodes.add(hp.code);
     nations.push({
       id: i,
       name: nm.name,
       adjective: nm.adjective,
-      color: '',
-      code: nationCode(nm.name, usedCodes),
+      color: hp?.color ?? '',
+      code: hp ? hp.code : nationCode(nm.name, usedCodes),
       player: '',
       ai: true,
       passive: settings.unclaimed === 'neutral',
@@ -196,6 +213,13 @@ export function createGame(input: CreateOptions = {}): GameState {
     reports: [],
   };
 
+  // No nation may start at (or within two cities of) the victory threshold.
+  {
+    const start = nations.map((n) => gen.map.cells.reduce((t, c) => t + (gen.owners[c.id] === n.id ? c.stars : 0), 0));
+    const floor = Math.max(...start) + 2 * CITY_STARS;
+    const v = settings.victory;
+    if (v.starThreshold > 0 && v.starThreshold < floor && !input.victory?.starThreshold) v.starThreshold = Math.min(total, floor);
+  }
   const forces = settings.startForces;
   const U = (t: UnitType, k: number) => Array.from({ length: k }, () => makeUnit(t));
   // Starting buildings and armies.
@@ -261,8 +285,11 @@ function assignColors(nations: Nation[], map: MapData, owners: number[]): void {
   }
   const palette = nationPalette(Math.max(16, nations.length));
   const used = new Set<string>();
+  // Preset (historic) colours stay; the rest avoid them and each other.
+  for (const n of nations) if (n.color) used.add(n.color);
   const order = [...nations].sort((a, b) => adj[b.id].size - adj[a.id].size);
   for (const n of order) {
+    if (n.color) continue;
     let best = palette.find((c) => !used.has(c)) ?? palette[0];
     let bestScore = -1;
     for (const col of palette) {
@@ -292,7 +319,24 @@ export function serializeState(s: GameState): string {
 
 export function deserializeState(json: string, map?: MapData): GameState {
   const raw = JSON.parse(json);
-  const m = map ?? generateMap(raw.settings.seed, raw.settings.nations, raw.settings.mapSize, raw.settings.geography ?? 'random').map;
+  const m = map ?? generateMap(raw.settings.seed, raw.settings.nations, raw.settings.mapSize, raw.settings.geography ?? 'random', isHistoric(raw.settings)).map;
   delete raw.mapSeed;
   return { ...raw, fx: raw.fx ?? [], map: m } as GameState;
+}
+
+/**
+ * Tutorial handicap (single player only): every other nation is passive, keeps
+ * just a token garrison and starts with a third of its stockpile, so a new
+ * player can take a city within the guided first match.
+ */
+export function prepareTutorial(s: GameState, me: number): void {
+  for (const n of s.nations) {
+    n.passive = n.id !== me;
+    if (n.id === me) {
+      n.ai = false;
+      continue;
+    }
+    for (const k of Object.keys(n.res) as (keyof typeof n.res)[]) n.res[k] = Math.floor(n.res[k] / 3);
+  }
+  for (const a of s.armies) if (a.owner !== me && a.domain === 'land') a.units = a.units.slice(0, 1);
 }

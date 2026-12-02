@@ -142,7 +142,7 @@ function nationRow(ui: UICtx, o: number, open: boolean): HTMLElement {
   const ally = isAllied(s, me, o);
   const row = h(
     'details',
-    { class: 'nation-row' + (n.alive ? '' : ' dead'), open },
+    { class: 'nation-row' + (n.alive ? '' : ' dead'), open, 'data-key': `n${o}` },
     h(
       'summary',
       null,

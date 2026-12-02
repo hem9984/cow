@@ -15,6 +15,7 @@ import type { GameSession } from './session';
 import { play, unlockAudio } from './sound';
 import { durationText, flag, gameClock, LAYERS, RES_ICON, RES_SHORT, saveSettings, settings, type MapLayer, type UICtx } from './ui/common';
 import { armyPanel, armyStatus, armyTitle, orderButtons, provincePanel } from './ui/panels';
+import { earlyGoals, ObjectivesPanel, TUTORIAL } from './ui/objectives';
 import {
   coalitionWindow,
   constructionWindow,
@@ -119,6 +120,7 @@ export class GameApp implements UICtx {
   private layer: MapLayer = 'political';
   private lastKnown = new Map<number, LastKnown>();
   private sheetOpen = true;
+  private objectives: ObjectivesPanel | null = null;
   private stripSig = '';
 
   constructor(
@@ -139,7 +141,12 @@ export class GameApp implements UICtx {
     this.corner = h('div', { id: 'corner' });
     this.buildCorner();
     this.buildRail();
+    if (session.me >= 0 && session.state.nations[session.me]) {
+      const tut = !!session.state.settings.tutorial;
+      this.objectives = new ObjectivesPanel(tut ? TUTORIAL : earlyGoals(session.state), tut ? 'tutorial' : 'goals', `${session.state.matchId}:${session.me}`);
+    }
     this.root.append(this.canvas, this.topbar, this.rail, this.side, this.strip, this.corner, this.toasts, this.banner, this.modalRoot);
+    if (this.objectives) this.root.append(this.objectives.el);
     document.body.append(this.root);
 
     this.renderer = new MapRenderer(this.canvas, session.state.map);
@@ -148,9 +155,12 @@ export class GameApp implements UICtx {
     const nat = session.state.nations[session.me];
     if (nat) {
       const cap = session.state.map.cells[nat.capital];
-      this.renderer.cam.zoom = Math.max(this.renderer.cam.zoom, 0.9);
+      // Start zoom follows local province size (dense regions such as Europe on Earth maps zoom in further).
+      const nd = cap.neighbors.map((n) => Math.hypot(session.state.map.cells[n].x - cap.x, session.state.map.cells[n].y - cap.y));
+      const local = nd.length ? nd.reduce((t, d) => t + d, 0) / nd.length : 60;
+      this.renderer.cam.zoom = Math.max(this.renderer.cam.zoom, Math.min(2.2, Math.max(0.9, (0.9 * 60) / local)));
       this.renderer.cam.centerOn(cap.x, cap.y);
-      this.selectedCell = nat.capital;
+      this.selectedCell = session.state.settings.tutorial ? -1 : nat.capital;
       this.sheetOpen = !matchMedia('(max-width: 760px)').matches;
     }
     const evs = session.state.events;
@@ -172,7 +182,7 @@ export class GameApp implements UICtx {
     this.renderTopbar();
     this.renderSide();
     this.renderStrip(true);
-    if (session.local && session.state.tick === 0) this.openWindow('help');
+    if (session.local && session.state.tick === 0 && !session.state.settings.tutorial) this.openWindow('help');
   }
 
   dispose(): void {
@@ -184,6 +194,7 @@ export class GameApp implements UICtx {
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
+    this.objectives?.dispose();
     this.session.dispose();
     this.root.remove();
   }
@@ -199,12 +210,18 @@ export class GameApp implements UICtx {
       } else this.toast(r.error ?? 'Order rejected', 'bad');
     } else if (okMsg) this.toast(okMsg, 'good');
     if (r.ok) play('ui', 0.6);
+    if (r.ok) this.ordersSent.add(cmd.type);
     this.refresh();
     return r.ok;
   }
 
+  /** Order types the player issued successfully this session (tutorial). */
+  private ordersSent = new Set<string>();
+
   private async sendRaw(cmd: Command): Promise<CommandResult> {
-    return this.session.send(cmd);
+    const r = await this.session.send(cmd);
+    if (r.ok) this.ordersSent.add(cmd.type);
+    return r;
   }
 
   confirmWar(nation: number, then: () => void): void {
@@ -341,6 +358,9 @@ export class GameApp implements UICtx {
     const { name, arg, body } = this.modal;
     if (this.busy(body)) return;
     const scroll = body.scrollTop;
+    // Keep expanded/collapsed rows as the player left them across refreshes.
+    const expanded = new Map<string, boolean>();
+    for (const d of body.querySelectorAll<HTMLDetailsElement>('details[data-key]')) expanded.set(d.dataset.key!, d.open);
     clear(body);
     const me = this.session.state.nations[this.session.me];
     if (!me && !['help', 'ranking', 'news', 'menu', 'gameover', 'settings'].includes(name)) {
@@ -368,6 +388,10 @@ export class GameApp implements UICtx {
     };
     const v = views[name];
     if (v) body.append(v());
+    for (const d of body.querySelectorAll<HTMLDetailsElement>('details[data-key]')) {
+      const o = expanded.get(d.dataset.key!);
+      if (o !== undefined) d.open = o;
+    }
     body.scrollTop = scroll;
   }
 
@@ -496,6 +520,7 @@ export class GameApp implements UICtx {
       this.lastTopbar = now;
       this.renderTopbar();
       this.renderStrip(false);
+      this.updateObjectives();
     }
     if (now - this.lastPanelRender > 800) {
       this.lastPanelRender = now;
@@ -503,6 +528,19 @@ export class GameApp implements UICtx {
       if (this.modal && !['help', 'trade', 'menu', 'war', 'settings', 'gameover'].includes(this.modal.name)) this.renderModal();
     }
   };
+
+  private updateObjectives(): void {
+    if (!this.objectives) return;
+    const newly = this.objectives.update({
+      s: this.session.state,
+      me: this.session.me,
+      selectedCell: this.selectedArmies.size ? -1 : this.selectedCell,
+      selectedArmies: [...this.selectedArmies],
+      openWindow: this.modal?.name ?? null,
+      ordersSent: this.ordersSent,
+    });
+    for (const t of newly) this.toast(`Objective complete: ${t}`, 'good');
+  }
 
   private renderTopbar(): void {
     const s = this.session.state;
@@ -935,7 +973,7 @@ export class GameApp implements UICtx {
   private click(sx: number, sy: number, right: boolean, shift: boolean, touch: boolean): void {
     const s = this.session.state;
     const [wx, wy] = this.renderer.cam.toWorld(sx, sy);
-    const hit = this.renderer.armyAt(sx, sy, touch ? 10 : 2);
+    const hit = this.renderer.armyAt(sx, sy, touch ? 5 : 2);
     if (hit?.cluster && hit.cluster.length > 1 && !this.targeting && !right) {
       // Clusters expand when tapped.
       this.renderer.cam.zoomAt(sx, sy, 2.2);

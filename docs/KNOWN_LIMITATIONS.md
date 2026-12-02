@@ -2,6 +2,9 @@
 
 - **Earth mode** uses real continents but procedurally generated nations, names and cities; the map does not wrap
   at the dateline and Antarctica is omitted. Random geography is fully procedural.
+- **Earth 1939** borders are modern 1:110m country outlines regrouped into 1939 powers with straight-line cuts;
+  small states can be one or two provinces, Cuba is missing, and coastlines near the 110m polygons' edges can
+  put a province in a neighbour's hands. It starts at peace rather than on 1 September 1939.
 - **Balance is prototype-level.** Numbers follow the spec's seeds and pass the acceptance matchups, but have only
   been tuned through AI-vs-AI simulation, not human playtesting.
 - **Canals** are not generated; ships move only through sea zones. Straits exist for land crossings only.
