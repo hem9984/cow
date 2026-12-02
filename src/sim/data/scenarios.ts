@@ -14,9 +14,17 @@ export interface Scenario {
   /** Default star threshold as a share of total stars (rounded to tens). */
   starShare: number;
   coalitionShare: number;
+  /** Real 1939 countries, capitals and cities (nation count comes from the map). */
+  historic?: boolean;
 }
 
 export const SCENARIOS: Scenario[] = [
+  {
+    id: 'earth-1939',
+    name: 'World War 1939 — Historic Earth',
+    description: 'The world of September 1939: ~78 real powers, colonies and dominions with their capitals and major cities on the real map.',
+    mapSize: 'world', geography: 'earth', nations: 100, speed: 'extended', starShare: 0.3, coalitionShare: 0.6, historic: true,
+  },
   {
     id: 'earth',
     name: 'World War — Earth (100 players)',

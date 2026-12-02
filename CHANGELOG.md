@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.2.0 — Pacing, tutorial, Earth 1939
+- **Pacing**: the AI attacks once its estimated battle odds (same combat formula as the simulation) clear a
+  threshold that depends on aggression and skill, stages troops next to targets it cannot take yet, prefers
+  cities, and only reinforces threatened cities. Victory thresholds never start within two cities of any
+  nation's starting stars (fixes instant wins on uneven duel maps). `scripts/pacing.ts` benchmarks it.
+- **Tutorial**: a guided 9-step first match (select capital → train → build → research → select army → move →
+  declare war → capture a province → take a city) against a passive sparring partner that only defends, with
+  the relevant control highlighted. Every other new match shows an early-objectives checklist.
+- **Earth 1939** scenario: 78 real powers, dominions and colonial federations of September 1939 on the Natural
+  Earth map, with ~370 real capitals and cities, real-place province names and denser provinces in Europe,
+  the Middle East, East Asia and Central America.
+- Fixes: the production server bundle crashed at start-up on the world-atlas JSON imports (it is now bundled);
+  dialogs keep expanded rows open across refreshes (Declare war could vanish on phones); start zoom follows
+  local province size.
+
 ## 2.1.0 — Map and mechanics
 - Irregular, wiggly provinces of varying size and border count; a sparse road / sea-lane network with curved
   roads that units follow.

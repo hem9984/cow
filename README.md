@@ -48,8 +48,11 @@ The client can also be hosted statically and pointed at a server with `VITE_SERV
 
 ## Playing
 
-- **Single-player**: choose a scenario (Duel, Skirmish, Regional, Continental, World War, or Earth with real
-  continents), speed and victory
+- **New players**: *Tutorial (first match)* on the main menu walks through a short guided match; every other
+  match shows an objectives checklist for the opening.
+- **Single-player**: choose a scenario (Duel, Skirmish, Regional, Continental, World War, Earth with real
+  continents, or **World War 1939 — Historic Earth** with the real countries, colonies and cities of 1939),
+  speed and victory
   mode (standard star threshold, coalition, total conquest, free-for-all or fully custom), then pick a country.
   Local games can be paused and run at 0.5–8× the preset speed; they autosave to the browser.
 - **Multiplayer**: host a match (it opens in a lobby), players claim countries — a country can never be

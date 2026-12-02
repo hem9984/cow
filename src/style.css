@@ -209,6 +209,19 @@ details.nation-row.dead { opacity: 0.5; }
 details.nation-row summary { display: flex; align-items: center; gap: 6px; cursor: pointer; list-style: none; }
 .market-row .row input { width: 100px; }
 
+.objectives {
+  position: absolute; top: calc(var(--top) + 8px); left: calc(var(--rail) + 8px); width: 270px; z-index: 17;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 16px #0007;
+}
+.objectives.tutorial { border-color: var(--accent-2); }
+.obj-head { width: 100%; display: flex; justify-content: space-between; align-items: center; background: transparent; border: 0; min-height: 30px; padding: 6px 10px; }
+.obj-body { padding: 0 10px 8px; }
+.obj-item { padding: 2px 0; color: var(--muted); }
+.obj-item.ok { color: var(--good); }
+.obj-step { display: flex; flex-direction: column; gap: 4px; }
+.tut-highlight { outline: 2px solid var(--accent) !important; outline-offset: 2px; animation: tutpulse 1.2s ease-in-out infinite; }
+@keyframes tutpulse { 50% { outline-color: transparent; } }
+
 /* -------------------------------------------------------------- phones */
 @media (max-width: 760px) {
   :root { --top: 46px; --rail: 0px; --tabbar: 58px; --strip: 52px; }
@@ -260,6 +273,8 @@ details.nation-row summary { display: flex; align-items: center; gap: 6px; curso
   .legend { max-width: 200px; }
   #app.has-selection:not(.sheet-collapsed) #corner .minimap, #app.has-selection:not(.sheet-collapsed) #corner .legend { display: none; }
 
+  .objectives { top: calc(var(--top) + 6px); left: 6px; width: calc(100vw - 72px); }
+  .objectives .obj-body { max-height: 30vh; overflow: auto; }
   #toasts { top: calc(var(--top) + 6px); width: calc(100vw - 70px); left: 8px; transform: none; align-items: flex-start; }
   .toast { font-size: 12px; padding: 6px 10px; }
 

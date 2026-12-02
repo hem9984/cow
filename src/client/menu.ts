@@ -1,4 +1,4 @@
-import { createGame, type CreateOptions } from '../sim/setup';
+import { createGame, prepareTutorial, type CreateOptions } from '../sim/setup';
 import { DOCTRINES, DOCTRINE_IDS, type DoctrineId } from '../sim/data/doctrines';
 import { SCENARIOS, SCENARIO_BY_ID, VICTORY_MODE_NAMES, validateVictory, type VictoryMode } from '../sim/data/scenarios';
 import { SPEED_NAMES } from '../sim/constants';
@@ -45,7 +45,8 @@ export function mainMenu(): void {
         'div',
         { class: 'card menu-buttons' },
         meta ? h('button', { class: 'primary', onclick: continueGame }, `Continue: ${meta.nation} (day ${meta.day})`, h('div', { class: 'small muted' }, `saved ${new Date(meta.savedAt).toLocaleString()}`)) : null,
-        h('button', { class: meta ? '' : 'primary', onclick: newGameScreen }, 'New single-player game'),
+        h('button', { class: meta ? '' : 'primary', onclick: startTutorial }, 'Tutorial (first match)', h('div', { class: 'small muted' }, 'A guided match against one passive neighbour.')),
+        h('button', { onclick: newGameScreen }, 'New single-player game'),
         h('button', { onclick: () => lobbyScreen() }, 'Multiplayer'),
         h('button', { onclick: () => helpScreen() }, 'How to play'),
       ),
@@ -57,6 +58,19 @@ export function mainMenu(): void {
       ),
     ),
   );
+}
+
+/** Guided first match: two nations on a tiny map; the neighbour never starts a war. */
+function startTutorial(): void {
+  const st = createGame({ scenario: 'duel', name: 'Tutorial', seed: 3, speed: 'rapid', difficulty: 'easy', tutorial: true, mode: 'standard' });
+  const me = 0;
+  prepareTutorial(st, me);
+  const nat = st.nations[me];
+  nat.player = localStorage.getItem(NAME_KEY) || 'Commander';
+  deleteSave();
+  const sess = new LocalSession(st, me);
+  sess.save();
+  startApp(sess);
 }
 
 function helpScreen(): void {

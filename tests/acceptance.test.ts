@@ -1,6 +1,7 @@
 // Acceptance tests required by spec section 15.
 import { describe, expect, it } from 'vitest';
 import { applyCommand } from '../src/sim/commands';
+import { createGame } from '../src/sim/setup';
 import { estimateDamage, fortProtection } from '../src/sim/combat';
 import { stepAA, launch } from '../src/sim/air';
 import { captureProvince } from '../src/sim/military';
@@ -77,6 +78,18 @@ describe('victory stars (spec 03)', () => {
     checkVictory(s);
     expect(s.over).toBe(true);
     expect(new Set(s.winner!.nations)).toEqual(new Set([a, b]));
+  });
+});
+
+describe('victory threshold sanity', () => {
+  it('no nation starts at or near the star threshold, even on uneven small maps', () => {
+    for (const seed of [2024, 1, 2, 3, 4, 5, 6, 7]) {
+      const s = createGame({ scenario: 'duel', seed });
+      const best = Math.max(...s.nations.map((n) => nationStars(s, n.id)));
+      expect(s.settings.victory.starThreshold).toBeGreaterThanOrEqual(best + 2 * CITY_STARS);
+      step(s);
+      expect(s.over).toBe(false);
+    }
   });
 });
 

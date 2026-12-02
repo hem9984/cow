@@ -97,6 +97,15 @@ this is what was implemented and why.
   difficulty changes how many actions it takes and how well it counters what it sees. Neutral controllers never
   start wars.
 
+- **Attack decisions (v2.2)**: offensives are chosen by simulated battle odds (`battleOdds` in ai.ts, built on
+  `estimateDamage`), not raw strength sums. Required odds: 1.45 − 0.35×aggression (−0.1 for skilled AIs, +0.25
+  for easy ones). Targets are ordered by value (cities first). When odds fall short but exceed 40% of the
+  requirement, the AI stages its forces in its own province next to the target. Reactive reinforcement covers
+  cities only, so rural ground trades hands and fronts move.
+- **Tutorial opponent**: in `settings.tutorial` matches, passive AIs neither research, build nor recruit, keep a
+  one-unit garrison per army and a third of their stockpile (`prepareTutorial`). It is a training dummy, not a
+  difficulty level.
+
 ## Event mapping (spec 14)
 | Spec event        | Implementation                                        |
 | ----------------- | ----------------------------------------------------- |
@@ -122,7 +131,18 @@ this is what was implemented and why.
 - **Earth geography**: Natural Earth 1:110m land polygons (public domain, via `world-atlas`), equirectangular
   between 58°S and 83°N; Antarctica and the dateline wrap are not modelled. Province density adapts so each
   nation gets ~24 provinces. Continents are assigned from geographic regions; random maps name their large
-  landmasses. Nations remain procedurally generated on the real map.
+  landmasses. Nations remain procedurally generated on the real map, except in Earth 1939.
+- **Earth 1939** (`src/sim/data/historic.ts`): province ownership comes from Natural Earth 1:110m *country*
+  polygons mapped to 1939 powers, plus longitude/latitude cuts for borders that differ from today (interwar
+  Poland, Bessarabia, Carpathian Ruthenia, East Prussia, Manchukuo, Japanese-occupied China, Tibet, Spanish
+  Morocco, British Somaliland and Cameroons, South Sakhalin). Colonial empires are split into playable
+  federations (British India, French West/Equatorial Africa, Belgian Congo, Dutch East Indies, French Indochina,
+  Italian East Africa, British East/West Africa, Rhodesia, Angola, Mozambique); remaining colonies and mandates
+  stay with their metropole. Powers too small to contain a province centre claim the province nearest their
+  capital; Cuba and the micro-states are not represented at this resolution. Cities are real and snap to the
+  nearest own province; rural provinces are named by direction from their nearest city ("North Lyon"). The
+  start is peaceful (no pre-set wars or alliances) so players choose their own war. Ownership is generated
+  inside `generateMap`, so saves still regenerate the map from the seed.
 
 ## Genre mechanics added in v2.1
 - Terrain stealth: militia (forest, hills, mountains, urban, jungle), commandos (any land), paratroopers (forest,
