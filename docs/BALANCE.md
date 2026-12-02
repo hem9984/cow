@@ -25,6 +25,22 @@ AA gun 18 vs air; strategic bomber 25 infrastructure damage; build times 90/180/
   no invalid state; average simulation tick 1.1 ms. Manpower is the main production limiter; oil and goods
   accumulate (the AI sells surplus on the market).
 
+## Pacing (v2.2)
+`npx tsx scripts/pacing.ts [seeds] [days] [nations] [size] [scenario]` runs AI-only matches and reports how
+often the map changes hands. Before/after the v2.2 AI pass (averages):
+
+| Benchmark | First city captured | City captures | Days with a city capture | Provinces changed hands | Leader's star share |
+| --------- | ------------------- | ------------- | ------------------------ | ----------------------- | ------------------- |
+| Medium random, 8 nations, 8 days, 4 seeds — before | day 2.9 | 5 | 3.75 / 8 | 8% | 19% |
+| Medium random, 8 nations, 8 days, 4 seeds — after | day 1.9 | 31 | 6.5 / 8 | 13% | 19% |
+| Earth, 100 nations, 5 days, 3 seeds — before | day 3.7 | 6 | 2.7 / 5 | 10% | 9% |
+| Earth, 100 nations, 5 days, 3 seeds — after | day 1.6 | 28 | 5 / 5 | 14% | 10% |
+| Earth 1939, 78 powers, 6 days, 2 seeds | day 1.4 | 71 | 5 / 6 | 6% | 7% (5 minor states eliminated) |
+
+Cities now change hands every day instead of rarely, without a runaway leader (leader share unchanged).
+The tutorial's sparring partner lets a scripted beginner take a city in ~19 game hours (~4 real minutes at
+Rapid; `tests/tutorial.test.ts`).
+
 ## Performance (spec 13/15)
 Measured in this repository's container (single Node process):
 
